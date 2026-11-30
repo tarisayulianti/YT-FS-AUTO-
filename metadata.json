@@ -1,0 +1,8 @@
+{
+  "name": "Remix Faceless Studio",
+  "description": "Studio produksi paket konten faceless multi-agent untuk YouTube (long-form \u0026 Shorts) dan TikTok.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
