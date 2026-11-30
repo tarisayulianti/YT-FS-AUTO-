@@ -1,0 +1,41 @@
+{
+  "name": "faceless-studio",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.3"
+  },
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "tsx server.ts --prod",
+    "build": "vite build && node scripts/check-dist.mjs",
+    "preview": "vite preview",
+    "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('server.js',{force:true});\"",
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test server/serverCore.test.ts server/r3Security.test.ts server/n3Putaran4.test.ts server/boundary.test.ts server/finalVerification.test.ts shared/agentSchemas.test.ts src/agents/dependencies.test.ts src/agents/pipeline.test.ts src/config/modelAutoConfig.test.ts src/knowledge/transparency.test.ts src/style/localMetrics.test.ts src/style/mergeProfiles.test.ts src/state/persistence.test.ts src/state/store.test.ts src/state/n3Recovery.test.ts src/ui/r3Ui.test.tsx src/ui/finalVUi.test.tsx"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "tsx": "^4.21.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "jsdom": "^31.0.1",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0"
+  }
+}
