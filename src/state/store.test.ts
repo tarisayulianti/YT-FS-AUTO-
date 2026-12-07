@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { FIXTURES } from '../../server/providers/mockFixtures';
 import { SAMPLE_PROFILE_FOR_TEST } from '../../shared/agentInputs';
 import { HISTORY_MAX } from '../../shared/constants';
-import type { HistoryEntry, PipelineRun } from '../../shared/schemas';
+import {
+  AgentModelConfigSchema,
+  ProviderIdSchema,
+  TtsConfigSchema,
+  type HistoryEntry,
+  type PipelineRun,
+} from '../../shared/schemas';
 import { isPipelineLocked, runPipeline } from '../agents/pipeline';
 import { DEFAULT_KNOWLEDGE } from '../knowledge/blocks';
 import { DEFAULT_MODEL_CONFIGS } from './defaults';
@@ -231,3 +237,41 @@ test('APPLY_ALL_MOCK_PRESET mengatur 8 agent & TTS ke mock sambil menjaga model 
   assert.equal(backToOpenRouter.ttsConfig?.providerId, 'openrouter');
   assert.equal(backToOpenRouter.ttsConfig?.model, 'openai/gpt-4o-mini-tts');
 });
+
+test('elevenlabs hanya sah untuk TTS (ditolak untuk agent LLM) dan APPLY_ALL_MOCK_PRESET tetap mengatur TTS ke mock', () => {
+  // ProviderIdSchema & AgentModelConfigSchema menolak elevenlabs
+  assert.equal(ProviderIdSchema.safeParse('elevenlabs').success, false);
+  const agentWithElevenLabs = AgentModelConfigSchema.safeParse({
+    ...DEFAULT_MODEL_CONFIGS[0],
+    providerId: 'elevenlabs',
+  });
+  assert.equal(agentWithElevenLabs.success, false);
+
+  // TtsConfigSchema menerima elevenlabs
+  const ttsParsed = TtsConfigSchema.safeParse({
+    providerId: 'elevenlabs',
+    model: 'eleven_multilingual_v2',
+    voice: 'zvwdXkM826FoslKWg6qW',
+    format: 'mp3',
+  });
+  assert.equal(ttsParsed.success, true);
+
+  // Preset Semua Mock tetap mengubah TTS menjadi mock walaupun sebelumnya elevenlabs
+  const initial = buildDefaultState();
+  const withElevenLabs = appReducer(initial, {
+    type: 'UPDATE_TTS_CONFIG',
+    patch: {
+      providerId: 'elevenlabs',
+      model: 'eleven_multilingual_v2',
+      voice: 'zvwdXkM826FoslKWg6qW',
+      format: 'mp3',
+    },
+  });
+  const allMockState = appReducer(withElevenLabs, { type: 'APPLY_ALL_MOCK_PRESET' });
+  assert.equal(allMockState.ttsConfig?.providerId, 'mock');
+  assert.equal(
+    allMockState.modelConfigs.every((c) => c.providerId === 'mock'),
+    true
+  );
+});
+

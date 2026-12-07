@@ -20,6 +20,9 @@ import {
 import {
   CATALOG_PROVIDER_IDS,
   type CatalogProviderId,
+  DEFAULT_ELEVENLABS_MODEL,
+  DEFAULT_ELEVENLABS_VOICE_ID,
+  ELEVENLABS_TTS_MODELS,
   JSON_MODES,
   MAX_FALLBACKS,
   MAX_TOKENS_LIMIT,
@@ -41,6 +44,7 @@ import type {
   JsonMode,
   ProviderId,
   SearchMode,
+  TtsProviderId,
 } from '../../../shared/schemas';
 import {
   disconnectNousOAuth,
@@ -1021,10 +1025,12 @@ export const ModelSettings: React.FC = () => {
         </div>
       </Card>
 
-      {/* Konfigurasi Model Suara Narasi (TTS — OpenRouter / Mock) */}
+      {/* Konfigurasi Model Suara Narasi (TTS — OpenRouter / ElevenLabs / Mock) */}
       {(() => {
         const ttsCfg = state.ttsConfig ?? DEFAULT_TTS_CONFIG;
         const isMockTts = ttsCfg.providerId === 'mock';
+        const isElevenLabsTts = ttsCfg.providerId === 'elevenlabs';
+        const isOpenRouterTts = ttsCfg.providerId === 'openrouter';
         const openrouterInfo = statusData?.providers.find((p) => p.id === 'openrouter');
         const openrouterCatalog = providerCatalogs.openrouter?.models ?? [];
         const audioCatalogModels = openrouterCatalog.filter(
@@ -1034,7 +1040,7 @@ export const ModelSettings: React.FC = () => {
         );
         const freeOpenrouterCatalogIds = openrouterCatalog.filter((m) => m.isFree).map((m) => m.id);
         const ttsWarnings: string[] = [];
-        if (!isMockTts) {
+        if (isOpenRouterTts) {
           if (openrouterInfo && !openrouterInfo.available) {
             ttsWarnings.push(
               `Provider OpenRouter belum tersedia di server (${openrouterInfo.statusNote}).`
@@ -1057,12 +1063,27 @@ export const ModelSettings: React.FC = () => {
               );
             }
           }
+        } else if (isElevenLabsTts) {
+          if (!ttsCfg.voice.trim()) {
+            ttsWarnings.push(
+              `Voice ID ElevenLabs belum diisi. Masukkan Voice ID (default: ${DEFAULT_ELEVENLABS_VOICE_ID}) agar Rakit Video dapat menghasilkan suara narasi.`
+            );
+          }
+          const trimmedElModel = ttsCfg.model.trim();
+          if (
+            trimmedElModel &&
+            !(ELEVENLABS_TTS_MODELS as readonly string[]).includes(trimmedElModel)
+          ) {
+            ttsWarnings.push(
+              `Model ElevenLabs "${trimmedElModel}" tidak termasuk allowlist yang didukung (${ELEVENLABS_TTS_MODELS.join(', ')}).`
+            );
+          }
         }
 
         return (
           <Card
-            title="Konfigurasi Model Suara Narasi (TTS — OpenRouter / Mock)"
-            description="Menentukan provider dan model yang digunakan halaman Rakit Video saat menghasilkan suara narasi (TTS) per klip voice. Pilih Mock (Simulasi) untuk uji pipeline tanpa jaringan/ID model, atau OpenRouter untuk suara asli."
+            title="Konfigurasi Model Suara Narasi (TTS — OpenRouter / ElevenLabs / Mock)"
+            description="Menentukan provider dan model yang digunakan halaman Rakit Video saat menghasilkan suara narasi (TTS) per klip voice. Pilih Mock (Simulasi) untuk uji pipeline tanpa jaringan/ID model, OpenRouter, atau ElevenLabs."
             tooltip="Nilai ID model OpenRouter Anda tetap tersimpan walau beralih ke Mock (Simulasi), dan aktif lagi saat kembali ke OpenRouter."
           >
             <div className="space-y-4">
@@ -1084,8 +1105,13 @@ export const ModelSettings: React.FC = () => {
                 <p className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-100">
                   Status TTS: <strong className="text-amber-300">Mock (Simulasi) aktif</strong> — tidak memerlukan ID model atau panggilan jaringan; Rakit Video membuat audio placeholder lokal.
                   {ttsCfg.model.trim()
-                    ? ` Model OpenRouter tersimpan ("${ttsCfg.model.trim()}") tetap dipertahankan.`
+                    ? ` Model tersimpan ("${ttsCfg.model.trim()}") tetap dipertahankan.`
                     : ''}
+                </p>
+              ) : isElevenLabsTts ? (
+                <p className="rounded-lg border border-sky-500/30 bg-sky-950/30 px-3 py-2 text-xs text-sky-100">
+                  Status TTS: <strong className="text-sky-300">ElevenLabs aktif</strong> — membutuhkan{' '}
+                  <code className="font-mono text-sky-200">ELEVENLABS_API_KEY</code> di Secrets server (tidak pernah dikirim ke browser) dan Voice ID ElevenLabs yang valid. Output audio berformat MP3.
                 </p>
               ) : (
                 !ttsCfg.model.trim() && (
@@ -1106,15 +1132,37 @@ export const ModelSettings: React.FC = () => {
                   <select
                     id="ms-tts-provider"
                     value={ttsCfg.providerId}
-                    onChange={(e) =>
-                      dispatch({
-                        type: 'UPDATE_TTS_CONFIG',
-                        patch: { providerId: e.target.value as ProviderId },
-                      })
-                    }
+                    onChange={(e) => {
+                      const nextProvider = e.target.value as TtsProviderId;
+                      if (nextProvider === 'elevenlabs') {
+                        const currentModel = ttsCfg.model.trim();
+                        const isValidElModel = (ELEVENLABS_TTS_MODELS as readonly string[]).includes(
+                          currentModel
+                        );
+                        const currentVoice = ttsCfg.voice.trim();
+                        dispatch({
+                          type: 'UPDATE_TTS_CONFIG',
+                          patch: {
+                            providerId: 'elevenlabs',
+                            model: isValidElModel ? currentModel : DEFAULT_ELEVENLABS_MODEL,
+                            voice:
+                              !currentVoice || currentVoice === 'alloy'
+                                ? DEFAULT_ELEVENLABS_VOICE_ID
+                                : currentVoice,
+                            format: 'mp3',
+                          },
+                        });
+                      } else {
+                        dispatch({
+                          type: 'UPDATE_TTS_CONFIG',
+                          patch: { providerId: nextProvider },
+                        });
+                      }
+                    }}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                   >
                     <option value="openrouter">{label('openrouter')}</option>
+                    <option value="elevenlabs">{label('elevenlabs')}</option>
                     <option value="mock">{label('mock')}</option>
                   </select>
                 </div>
@@ -1126,6 +1174,8 @@ export const ModelSettings: React.FC = () => {
                   >
                     {isMockTts
                       ? 'ID Model TTS OpenRouter (Tersimpan — tidak dibutuhkan di Mock)'
+                      : isElevenLabsTts
+                      ? 'Model TTS ElevenLabs'
                       : 'ID Model TTS OpenRouter'}
                   </label>
                   <input
@@ -1142,11 +1192,39 @@ export const ModelSettings: React.FC = () => {
                     placeholder={
                       isMockTts
                         ? 'Tidak dibutuhkan di mode Mock'
+                        : isElevenLabsTts
+                        ? DEFAULT_ELEVENLABS_MODEL
                         : 'Kosong — isi ID model TTS OpenRouter'
                     }
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 disabled:opacity-60"
                   />
-                  {!isMockTts && openrouterCatalog.length > 0 && (
+                  {isElevenLabsTts && (
+                    <select
+                      aria-label="Pilih cepat model ElevenLabs"
+                      value={
+                        (ELEVENLABS_TTS_MODELS as readonly string[]).includes(ttsCfg.model)
+                          ? ttsCfg.model
+                          : ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          dispatch({
+                            type: 'UPDATE_TTS_CONFIG',
+                            patch: { model: e.target.value },
+                          });
+                        }
+                      }}
+                      className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
+                    >
+                      <option value="">-- Pilih model ElevenLabs --</option>
+                      <option value="eleven_multilingual_v2">
+                        eleven_multilingual_v2 (Default — dukung Bahasa Indonesia)
+                      </option>
+                      <option value="eleven_v3">eleven_v3</option>
+                      <option value="eleven_turbo_v2_5">eleven_turbo_v2_5</option>
+                    </select>
+                  )}
+                  {isOpenRouterTts && openrouterCatalog.length > 0 && (
                     <select
                       aria-label="Pilih cepat model TTS dari katalog OpenRouter"
                       value={openrouterCatalog.some((m) => m.id === ttsCfg.model) ? ttsCfg.model : ''}
@@ -1188,7 +1266,7 @@ export const ModelSettings: React.FC = () => {
                     htmlFor="ms-tts-voice"
                     className="block text-xs font-medium text-slate-200 mb-1"
                   >
-                    Nama Suara (Voice)
+                    {isElevenLabsTts ? 'Voice ID ElevenLabs' : 'Nama Suara (Voice)'}
                   </label>
                   <input
                     id="ms-tts-voice"
@@ -1200,7 +1278,9 @@ export const ModelSettings: React.FC = () => {
                         patch: { voice: e.target.value },
                       })
                     }
-                    placeholder="Mis. alloy, nova, echo"
+                    placeholder={
+                      isElevenLabsTts ? DEFAULT_ELEVENLABS_VOICE_ID : 'Mis. alloy, nova, echo'
+                    }
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
                   />
                 </div>
@@ -1214,18 +1294,24 @@ export const ModelSettings: React.FC = () => {
                   </label>
                   <select
                     id="ms-tts-format"
-                    value={ttsCfg.format}
+                    value={isElevenLabsTts ? 'mp3' : ttsCfg.format}
+                    disabled={isElevenLabsTts}
                     onChange={(e) =>
                       dispatch({
                         type: 'UPDATE_TTS_CONFIG',
                         patch: { format: e.target.value === 'wav' ? 'wav' : 'mp3' },
                       })
                     }
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 disabled:opacity-60"
                   >
                     <option value="mp3">MP3 (audio/mpeg)</option>
                     <option value="wav">WAV (audio/wav)</option>
                   </select>
+                  {isElevenLabsTts && (
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Output ElevenLabs selalu MP3 (audio/mpeg).
+                    </p>
+                  )}
                 </div>
               </div>
             </div>

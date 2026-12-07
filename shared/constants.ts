@@ -32,6 +32,18 @@ export const SEARCH_MODES = ['two_step', 'single'] as const;
 
 export const PROVIDER_IDS = ['mock', 'gemini', 'openrouter', 'nous', 'apinex', 'custom'] as const;
 
+export const TTS_PROVIDER_IDS = ['openrouter', 'mock', 'elevenlabs'] as const;
+export type TtsProviderId = (typeof TTS_PROVIDER_IDS)[number];
+
+export const ELEVENLABS_TTS_MODELS = [
+  'eleven_multilingual_v2',
+  'eleven_v3',
+  'eleven_turbo_v2_5',
+] as const;
+export type ElevenLabsTtsModelId = (typeof ELEVENLABS_TTS_MODELS)[number];
+export const DEFAULT_ELEVENLABS_MODEL: ElevenLabsTtsModelId = 'eleven_multilingual_v2';
+export const DEFAULT_ELEVENLABS_VOICE_ID = 'zvwdXkM826FoslKWg6qW';
+
 export const CATALOG_PROVIDER_IDS = ['openrouter', 'nous', 'apinex'] as const;
 export type CatalogProviderId = (typeof CATALOG_PROVIDER_IDS)[number];
 
