@@ -1,7 +1,7 @@
-import test from 'node:test';
+import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act, useState } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { SAMPLE_PROFILE_FOR_TEST } from '../../shared/agentInputs';
 import { FIXTURES } from '../../server/providers/mockFixtures';
@@ -19,6 +19,8 @@ import {
   hasCorruptBackup,
   STORAGE_KEY,
 } from '../state/persistence';
+import App from '../App';
+import { getAccessToken, getProviderStatus, setAccessToken } from '../api/client';
 import { StoreProvider, useStore } from '../state/store';
 import { AccessibleDialog } from './components/AccessibleDialog';
 import { AppShell } from './components/AppShell';
@@ -57,10 +59,34 @@ interface DomHarness {
   cleanup: () => void;
 }
 
+let createRootImpl: ((container: Element | DocumentFragment) => Root) | null = null;
+
+before(async () => {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const savedWindow = g.window;
+  const savedDocument = g.document;
+  const bootstrapDom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'http://localhost:3000/',
+  });
+  g.window = bootstrapDom.window;
+  g.document = bootstrapDom.window.document;
+  try {
+    const mod = await import('react-dom/client');
+    createRootImpl = mod.createRoot;
+  } finally {
+    bootstrapDom.window.close();
+    if (savedWindow === undefined) delete g.window;
+    else g.window = savedWindow;
+    if (savedDocument === undefined) delete g.document;
+    else g.document = savedDocument;
+  }
+});
+
 function renderInDom(
   element: React.ReactElement,
   seedStorage: Record<string, string> = {}
 ): DomHarness {
+  assert.ok(createRootImpl, 'react-dom/client createRoot harus sudah terinisialisasi');
   const g = globalThis as unknown as Record<string, unknown>;
   const saved = new Map<string, unknown>();
   for (const key of GLOBAL_KEYS) {
@@ -99,7 +125,7 @@ function renderInDom(
   g.IS_REACT_ACT_ENVIRONMENT = true;
 
   const rootEl = w.document.getElementById('root')!;
-  const root: Root = createRoot(rootEl);
+  const root: Root = createRootImpl(rootEl);
 
   act(() => {
     root.render(element);
@@ -545,13 +571,137 @@ test('R3-08 & R3-17 & N3-08: AppShell menampilkan cadangan korup serta menonakti
     assert.ok(findButton(corruptHarness.rootEl, 'Unduh cadangan korup'));
     assert.ok(findButton(corruptHarness.rootEl, 'Hapus cadangan'));
     assert.ok(corruptHarness.rootEl.textContent?.includes('Privasi & Data'));
-    assert.equal(corruptHarness.rootEl.textContent?.includes('APP_ACCESS_CODE'), false);
 
     clearCorruptBackup();
     assert.equal(hasCorruptBackup(), false);
     assert.equal(corruptHarness.dom.window.localStorage.getItem(CORRUPT_BACKUP_KEY), null);
   } finally {
     corruptHarness.cleanup();
+  }
+
+  // Gate hadir sebelum halaman studio bila belum login, membuka saat kode valid, dan kembali ke gate saat 401
+  const prevFetch = globalThis.fetch;
+  let force401 = false;
+  let capturedAuthHeader: string | null = null;
+  setAccessToken(null);
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = String(input);
+    const hdrs = new Headers(init?.headers);
+    if (u.includes('/api/access/status')) {
+      return new Response(JSON.stringify({ gateEnabled: true, authenticated: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('/api/access/verify')) {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { code?: string };
+      if (parsed.code !== 'rahasia-studio') {
+        return new Response(
+          JSON.stringify({ error: { code: 'unauthorized', message: 'Kode akses salah.' } }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          gateEnabled: true,
+          token: 'tok-ui-test-123',
+          expiresAt: '2026-12-01T00:00:00.000Z',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('/api/access/logout')) {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('/api/providers/status')) {
+      capturedAuthHeader = hdrs.get('authorization');
+      if (force401) {
+        return new Response(
+          JSON.stringify({ error: { code: 'unauthorized', message: 'Sesi kedaluwarsa.' } }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          providers: [],
+          dailyCallsUsed: 0,
+          dailyCallCap: 300,
+          nousOAuthEnabled: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  }) as typeof fetch;
+
+  const gateHarness = renderInDom(React.createElement(App));
+  try {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const gateEl = gateHarness.rootEl.querySelector('[data-testid="access-gate"]');
+    assert.ok(gateEl, 'AccessGate harus tampil sebelum semua halaman saat belum login');
+    assert.ok(gateHarness.rootEl.textContent?.includes('APP_ACCESS_CODE'));
+    assert.equal(gateHarness.rootEl.querySelector('main'), null, 'Halaman studio tidak boleh dirender sebelum login');
+
+    const inputEl = gateHarness.rootEl.querySelector('#access-code-input') as HTMLInputElement;
+    assert.ok(inputEl);
+    const valDesc = Object.getOwnPropertyDescriptor(
+      gateHarness.dom.window.HTMLInputElement.prototype,
+      'value'
+    );
+
+    // 1. Kode salah -> tetap di gate + tampilkan alert error
+    act(() => {
+      valDesc?.set?.call(inputEl, 'salah-banget');
+      inputEl.dispatchEvent(new gateHarness.dom.window.Event('input', { bubbles: true }));
+      inputEl.dispatchEvent(new gateHarness.dom.window.Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      findButton(gateHarness.rootEl, 'Masuk').click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.ok(gateHarness.rootEl.querySelector('[data-testid="access-gate"]'));
+    assert.ok(gateHarness.rootEl.querySelector('[role="alert"]')?.textContent?.includes('Kode akses salah'));
+
+    // 2. Kode benar -> masuk ke halaman studio dan token tersimpan di memori
+    act(() => {
+      valDesc?.set?.call(inputEl, 'rahasia-studio');
+      inputEl.dispatchEvent(new gateHarness.dom.window.Event('input', { bubbles: true }));
+      inputEl.dispatchEvent(new gateHarness.dom.window.Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      findButton(gateHarness.rootEl, 'Masuk').click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    assert.equal(gateHarness.rootEl.querySelector('[data-testid="access-gate"]'), null);
+    assert.ok(gateHarness.rootEl.querySelector('main'), 'Halaman studio harus tampil setelah login berhasil');
+    assert.equal(getAccessToken(), 'tok-ui-test-123');
+    assert.ok(findButton(gateHarness.rootEl, 'Keluar'));
+
+    // 3. Klien mengirim header Authorization: Bearer dan kembali ke gate bila menerima 401
+    await getProviderStatus();
+    assert.equal(capturedAuthHeader, 'Bearer tok-ui-test-123');
+
+    force401 = true;
+    await act(async () => {
+      await assert.rejects(() => getProviderStatus());
+    });
+    assert.equal(getAccessToken(), null);
+    assert.ok(
+      gateHarness.rootEl.querySelector('[data-testid="access-gate"]'),
+      'Respons 401 harus mengarahkan kembali ke AccessGate'
+    );
+  } finally {
+    setAccessToken(null);
+    gateHarness.cleanup();
+    globalThis.fetch = prevFetch;
   }
 
   // N3-08: Tombol konflik tab di AppShell disabled saat isPipelineLocked() === true dan aktif setelah selesai

@@ -381,6 +381,20 @@ export const RevisionFeedbackSchema = z.object({
 });
 export type RevisionFeedback = z.infer<typeof RevisionFeedbackSchema>;
 
+export const TtsConfigSchema = z.object({
+  providerId: ProviderIdSchema.default('openrouter'),
+  model: z
+    .string()
+    .max(120)
+    .refine((v) => v === '' || MODEL_ID_REGEX.test(v), {
+      message:
+        'ID model TTS hanya boleh berisi huruf, angka, titik, garis bawah, titik dua, garis miring, dan tanda hubung.',
+    }),
+  voice: z.string().trim().min(1).max(64).default('alloy'),
+  format: z.enum(['mp3', 'wav']).default('mp3'),
+});
+export type TtsConfig = z.infer<typeof TtsConfigSchema>;
+
 export const ExportFileSchema = z.object({
   schemaVersion: z.literal(EXPORT_SCHEMA_VERSION),
   exportedAt: z.string().min(1).max(64),
@@ -388,6 +402,7 @@ export const ExportFileSchema = z.object({
   styleProfiles: z.array(StyleProfileSchema).max(30),
   styleReferences: z.array(StyleReferenceSchema).max(30),
   modelConfigs: z.array(AgentModelConfigSchema).max(20),
+  ttsConfig: TtsConfigSchema.optional(),
   knowledge: z.array(KnowledgeBlockSchema).max(32),
   history: z.array(HistoryEntrySchema).max(HISTORY_MAX),
   lastIdeas: AgentResultSchema.optional(),

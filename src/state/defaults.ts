@@ -8,6 +8,7 @@ export {
   RECOMMENDED_AGENT_SETTINGS,
   createDefaultModelConfigs,
   DEFAULT_MODEL_CONFIGS,
+  DEFAULT_TTS_CONFIG,
   MODEL_PRESETS,
   detectModelPreset,
   defaultModelForProvider,

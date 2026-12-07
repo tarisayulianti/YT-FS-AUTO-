@@ -1,4 +1,4 @@
-import type { AgentId, AgentModelConfig, ProviderId } from './schemas';
+import type { AgentId, AgentModelConfig, ProviderId, TtsConfig } from './schemas';
 
 /**
  * ID model Gemini bawaan mengikuti scaffold AI Studio (gemini-4-hydrogen).
@@ -104,3 +104,10 @@ export function defaultModelForProvider(providerId: ProviderId): string {
       return DEFAULT_CUSTOM_MODEL;
   }
 }
+
+export const DEFAULT_TTS_CONFIG: TtsConfig = {
+  providerId: 'openrouter',
+  model: '',
+  voice: 'alloy',
+  format: 'mp3',
+};

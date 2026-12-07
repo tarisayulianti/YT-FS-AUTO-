@@ -61,6 +61,7 @@ import {
 } from '../../config/modelAutoConfig';
 import { evaluateModelPolicy } from '../../../shared/modelPolicy';
 import {
+  DEFAULT_TTS_CONFIG,
   defaultModelForProvider,
   detectModelPreset,
   MODEL_PRESETS,
@@ -1023,6 +1024,198 @@ export const ModelSettings: React.FC = () => {
           </span>
         </div>
       </Card>
+
+      {/* Konfigurasi Model Suara Narasi (TTS — OpenRouter) */}
+      {(() => {
+        const ttsCfg = state.ttsConfig ?? DEFAULT_TTS_CONFIG;
+        const openrouterInfo = statusData?.providers.find((p) => p.id === 'openrouter');
+        const openrouterCatalog = providerCatalogs.openrouter?.models ?? [];
+        const audioCatalogModels = openrouterCatalog.filter(
+          (m) =>
+            m.outputModalities?.includes('audio') ||
+            /\b(audio|tts|speech|voice|kokoro|whisper)\b/i.test(m.id)
+        );
+        const freeOpenrouterCatalogIds = openrouterCatalog.filter((m) => m.isFree).map((m) => m.id);
+        const ttsWarnings: string[] = [];
+        if (openrouterInfo && !openrouterInfo.available) {
+          ttsWarnings.push(
+            `Provider OpenRouter belum tersedia di server (${openrouterInfo.statusNote}).`
+          );
+        }
+        if (ttsCfg.model.trim() && openrouterInfo?.modelPolicy) {
+          const policyEval = evaluateModelPolicy(
+            openrouterInfo.modelPolicy,
+            'openrouter',
+            ttsCfg.model.trim(),
+            freeOpenrouterCatalogIds
+          );
+          if (!policyEval.allowed) {
+            const allowedText =
+              policyEval.allowlist.length > 0
+                ? policyEval.allowlist.join(', ')
+                : 'lihat OPENROUTER_MODEL_ALLOWLIST di server';
+            ttsWarnings.push(
+              `Model TTS "${ttsCfg.model}" tidak diizinkan kebijakan server saat ini (${allowedText}).`
+            );
+          }
+        }
+
+        return (
+          <Card
+            title="Konfigurasi Model Suara Narasi (TTS — OpenRouter)"
+            description="Menentukan model OpenRouter yang digunakan halaman Rakit Video saat menghasilkan suara narasi (TTS) per klip voice. Tidak ada ID model TTS yang di-hardcode."
+            tooltip="Gunakan tombol 'Muat Model Gratis' pada kartu OpenRouter di atas untuk melihat daftar model aktif dari katalog OpenRouter."
+          >
+            <div className="space-y-4">
+              {ttsWarnings.length > 0 && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-100"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                  <ul className="space-y-1 list-disc list-inside">
+                    {ttsWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {!ttsCfg.model.trim() && (
+                <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-300">
+                  Status model TTS: <strong className="text-amber-300">belum diatur</strong>. Masukkan ID model OpenRouter yang mendukung output audio/TTS untuk mengaktifkan pembuatan suara narasi di Rakit Video.
+                </p>
+              )}
+
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label
+                    htmlFor="ms-tts-provider"
+                    className="block text-xs font-medium text-slate-200 mb-1"
+                  >
+                    Provider TTS
+                  </label>
+                  <select
+                    id="ms-tts-provider"
+                    value={ttsCfg.providerId}
+                    onChange={(e) =>
+                      dispatch({
+                        type: 'UPDATE_TTS_CONFIG',
+                        patch: { providerId: e.target.value as ProviderId },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                  >
+                    <option value="openrouter">{label('openrouter')}</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="ms-tts-model"
+                    className="block text-xs font-medium text-slate-200 mb-1"
+                  >
+                    ID Model TTS OpenRouter
+                  </label>
+                  <input
+                    id="ms-tts-model"
+                    type="text"
+                    value={ttsCfg.model}
+                    onChange={(e) =>
+                      dispatch({
+                        type: 'UPDATE_TTS_CONFIG',
+                        patch: { model: e.target.value },
+                      })
+                    }
+                    placeholder="Kosong — isi ID model TTS OpenRouter"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
+                  />
+                  {openrouterCatalog.length > 0 && (
+                    <select
+                      aria-label="Pilih cepat model TTS dari katalog OpenRouter"
+                      value={openrouterCatalog.some((m) => m.id === ttsCfg.model) ? ttsCfg.model : ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          dispatch({
+                            type: 'UPDATE_TTS_CONFIG',
+                            patch: { model: e.target.value },
+                          });
+                        }
+                      }}
+                      className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
+                    >
+                      <option value="">-- Pilih dari katalog live OpenRouter --</option>
+                      {audioCatalogModels.length > 0 && (
+                        <optgroup label={`Model Audio/TTS (${audioCatalogModels.length})`}>
+                          {audioCatalogModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.isFree ? '[GRATIS] ' : ''}
+                              {m.id}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="Model Katalog Lainnya">
+                        {openrouterCatalog.slice(0, 60).map((m) => (
+                          <option key={`all-${m.id}`} value={m.id}>
+                            {m.isFree ? '[GRATIS] ' : ''}
+                            {m.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="ms-tts-voice"
+                    className="block text-xs font-medium text-slate-200 mb-1"
+                  >
+                    Nama Suara (Voice)
+                  </label>
+                  <input
+                    id="ms-tts-voice"
+                    type="text"
+                    value={ttsCfg.voice}
+                    onChange={(e) =>
+                      dispatch({
+                        type: 'UPDATE_TTS_CONFIG',
+                        patch: { voice: e.target.value },
+                      })
+                    }
+                    placeholder="Mis. alloy, nova, echo"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="ms-tts-format"
+                    className="block text-xs font-medium text-slate-200 mb-1"
+                  >
+                    Format Audio
+                  </label>
+                  <select
+                    id="ms-tts-format"
+                    value={ttsCfg.format}
+                    onChange={(e) =>
+                      dispatch({
+                        type: 'UPDATE_TTS_CONFIG',
+                        patch: { format: e.target.value === 'wav' ? 'wav' : 'mp3' },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                  >
+                    <option value="mp3">MP3 (audio/mpeg)</option>
+                    <option value="wav">WAV (audio/wav)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </Card>
+        );
+      })()}
 
       {/* Konfigurasi Per Agent */}
       <div className="space-y-4">

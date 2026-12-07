@@ -2,7 +2,7 @@ import type { AgentId, ProviderId } from '../shared/schemas';
 import { ProviderCallError, sanitizeErrorMessage, type ProviderErrorKind } from './providers/types';
 
 export interface CallLogMeta {
-  agentId: AgentId | 'provider_test';
+  agentId: AgentId | 'provider_test' | 'tts';
   providerId: ProviderId;
   status: 'ok' | 'error';
   latencyMs: number;

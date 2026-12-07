@@ -22,9 +22,11 @@ import { SelectField } from '../components/FormFields';
 import { HistoryPanel } from '../components/HistoryPanel';
 import { StatusBadge } from '../components/StatusBadge';
 import { StepList } from '../components/StepList';
+import { WorkflowV2Status } from '../components/WorkflowV2Status';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { Tooltip } from '../components/Tooltip';
 import { AgentOutput } from '../renderers/AgentOutput';
+import { mapPipelineToWorkflowV2 } from '../../../shared/workflowV2';
 
 export const VideoStudio: React.FC = () => {
   const { state, dispatch } = useStore();
@@ -420,6 +422,8 @@ export const VideoStudio: React.FC = () => {
                   </button>
                 </div>
               )}
+
+              <WorkflowV2Status steps={mapPipelineToWorkflowV2(activeRun, state.profile)} />
 
               <StepList
                 run={activeRun}

@@ -1,0 +1,131 @@
+export type WorkflowStepStatusV2 =
+  | 'pending'
+  | 'running'
+  | 'pass'
+  | 'fail'
+  | 'blocked'
+  | 'skipped'
+  | 'not-configured';
+
+export interface WorkflowStepV2 {
+  id: string;
+  name: string;
+  module: string;
+  status: WorkflowStepStatusV2;
+  detail?: string;
+}
+
+export const WORKFLOW_V2_STEPS_DEFINITION: Omit<WorkflowStepV2, 'status' | 'detail'>[] = [
+  { id: 'setup_channel', name: 'Pengaturan Channel', module: 'SetupChannel' },
+  { id: 'niche_validation', name: 'Validasi Niche', module: 'NicheValidation' },
+  { id: 'researcher', name: 'Riset Topik', module: 'Researcher' },
+  { id: 'scriptwriter', name: 'Penulis Naskah', module: 'Scriptwriter' },
+  { id: 'script_qa', name: 'Gerbang QA Naskah', module: 'ScriptQa' },
+  { id: 'visual', name: 'Pengarah Visual', module: 'Visual' },
+  { id: 'packaging', name: 'Pengemas Judul & Hook', module: 'Packaging' },
+  { id: 'compliance', name: 'Gerbang QA Kepatuhan', module: 'Compliance' },
+  { id: 'orchestrator', name: 'Orkestrator Paket', module: 'Orchestrator' },
+  { id: 'rakit_video', name: 'Rakit Video & Timeline', module: 'RakitVideo' },
+  { id: 'tts_generation', name: 'Pembuatan Narasi TTS', module: 'TtsGenerator' },
+  { id: 'render_qc', name: 'Render & QA Final', module: 'RenderQc' },
+  { id: 'export_center', name: 'Export Center & Paket Akhir', module: 'ExportCenter' },
+  { id: 'publish_ready', name: 'Siap Publikasi', module: 'PublishReady' },
+];
+
+import type { PipelineRun, ChannelProfile } from './schemas';
+import { NICHE_VALIDATION_THRESHOLDS_CONFIG, isNicheValidationConfigured } from './nicheValidationConfig';
+
+export function mapPipelineToWorkflowV2(
+  run?: PipelineRun | null,
+  profile?: ChannelProfile | null,
+  hasEdl?: boolean,
+  hasRenderedVideo?: boolean,
+  qcVerdict?: string | null
+): WorkflowStepV2[] {
+  const profileConfigured = Boolean(profile && profile.niche?.trim());
+  const nicheConfigured = isNicheValidationConfigured(NICHE_VALIDATION_THRESHOLDS_CONFIG);
+
+  const getStepState = (stepId: string): WorkflowStepStatusV2 => {
+    if (!run) return 'pending';
+    const st = run.steps[stepId as keyof typeof run.steps];
+    if (!st) return 'pending';
+    if (st.status === 'done') return 'pass';
+    if (st.status === 'failed') return 'fail';
+    if (st.status === 'skipped') return 'skipped';
+    if (st.status === 'running') return 'running';
+    return 'pending';
+  };
+
+  return WORKFLOW_V2_STEPS_DEFINITION.map((def) => {
+    let status: WorkflowStepStatusV2 = 'pending';
+    let detail: string | undefined = undefined;
+
+    switch (def.id) {
+      case 'setup_channel':
+        status = profileConfigured ? 'pass' : 'not-configured';
+        detail = profileConfigured ? 'Channel terkonfigurasi' : 'Belum diatur';
+        break;
+      case 'niche_validation':
+        status = nicheConfigured ? 'pass' : 'not-configured';
+        detail = nicheConfigured ? 'Ambang validasi terisi' : 'Belum dikonfigurasi (TODO)';
+        break;
+      case 'researcher':
+        status = run?.input.includeResearch ? getStepState('researcher') : 'skipped';
+        break;
+      case 'scriptwriter':
+        status = getStepState('scriptwriter');
+        break;
+      case 'script_qa':
+        status =
+          getStepState('scriptwriter') === 'pass'
+            ? 'pass'
+            : getStepState('scriptwriter') === 'fail'
+            ? 'fail'
+            : 'pending';
+        break;
+      case 'visual':
+        status = getStepState('visual');
+        break;
+      case 'packaging':
+        status = getStepState('packaging');
+        break;
+      case 'compliance':
+        status = getStepState('compliance');
+        if (run && run.steps.compliance.status === 'done' && run.complianceRounds.length > 0) {
+          const lastV = run.complianceRounds[run.complianceRounds.length - 1];
+          if (lastV.verdict === 'reject') status = 'fail';
+        }
+        break;
+      case 'orchestrator':
+        status = getStepState('orchestrator');
+        break;
+      case 'rakit_video':
+        status = hasEdl ? 'pass' : 'pending';
+        break;
+      case 'tts_generation':
+        status = hasEdl ? 'pass' : 'pending';
+        break;
+      case 'render_qc':
+        status = hasRenderedVideo ? (qcVerdict === 'REJECT' ? 'fail' : 'pass') : 'pending';
+        break;
+      case 'export_center':
+        status = hasRenderedVideo ? 'pass' : 'pending';
+        break;
+      case 'publish_ready':
+        status = hasRenderedVideo && qcVerdict === 'PASS' ? 'pass' : 'pending';
+        break;
+    }
+
+    if (run?.status === 'blocked' && (status === 'fail' || status === 'pending')) {
+      status = 'blocked';
+    }
+
+    return { ...def, status, detail };
+  });
+}
+
+export function isWorkflowBlocked(steps: readonly WorkflowStepV2[]): boolean {
+  return steps.some(
+    (s) => s.status === 'fail' || s.status === 'blocked' || s.status === 'not-configured'
+  );
+}

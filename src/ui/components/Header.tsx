@@ -1,8 +1,9 @@
 import React, { useRef, useState } from 'react';
-import { Download, Trash2, Upload } from 'lucide-react';
+import { Download, LogOut, Trash2, Upload } from 'lucide-react';
 import type { ExportFile } from '../../../shared/schemas';
 import { isPipelineLocked } from '../../agents/pipeline';
 import { label } from '../../config/labels';
+import { useOptionalAuth } from '../../state/authContext';
 import { usePipeline } from '../../state/pipelineContext';
 import {
   buildRawExportPayload,
@@ -35,6 +36,7 @@ export interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({ title, subtitle }) => {
   const { state, dispatch } = useStore();
   const { isBusy } = usePipeline();
+  const auth = useOptionalAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [importCandidate, setImportCandidate] = useState<{
     file: ExportFile;
@@ -43,6 +45,7 @@ export const Header: React.FC<HeaderProps> = ({ title, subtitle }) => {
   const [actionError, setActionError] = useState<string | null>(null);
   const [rawExportAvailable, setRawExportAvailable] = useState(false);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const pipelineLocked = isBusy || isPipelineLocked();
   const dirty = isDirty(state);
@@ -240,6 +243,26 @@ export const Header: React.FC<HeaderProps> = ({ title, subtitle }) => {
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Hapus Data</span>
             </button>
+
+            {auth?.gateEnabled && (
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={async () => {
+                  setLoggingOut(true);
+                  try {
+                    await auth.logout();
+                  } finally {
+                    setLoggingOut(false);
+                  }
+                }}
+                aria-label="Keluar dari sesi studio"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 transition-colors"
+              >
+                <LogOut className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                <span>{loggingOut ? 'Keluar...' : 'Keluar'}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

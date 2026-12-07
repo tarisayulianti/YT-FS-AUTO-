@@ -12,6 +12,7 @@ import {
   resumeRun,
   retryStep,
   runPipeline,
+  skipStep,
   type PipelineContext,
 } from './pipeline';
 
@@ -224,3 +225,93 @@ test('F-17, F-19, retryStep: lock berjalan sebelum onRunUpdate, retryStep merese
   assert.deepEqual(savedHistory[0].selection, { titleIndex: 2, hookIndex: 1 });
   assert.equal(savedHistory[0].createdAt, '2026-01-01T00:00:00.000Z');
 });
+
+test('Pipeline (a) langkah gagal menghentikan pipeline & (b) resume dari langkah gagal', async () => {
+  let failOnce = true;
+  const { ctx } = makeBaseCtx(async (req) => {
+    if (req.agentId === 'visual' && failOnce) {
+      failOnce = false;
+      throw new Error('Visual agent failed');
+    }
+    return makeResult(req.agentId, fixtureFor(req.agentId));
+  });
+
+  const res1 = await runPipeline(
+    { topic: 'Uji gagal step', targetPlatform: 'youtube_shorts', includeResearch: false },
+    ctx
+  );
+  assert.equal(res1.status, 'paused');
+  assert.equal(res1.steps.visual.status, 'failed');
+
+  // Resume
+  const res2 = await resumeRun(res1, ctx);
+  assert.equal(res2.status, 'completed');
+  assert.equal(res2.steps.visual.status, 'done');
+});
+
+test('Pipeline (c) revise mentok MAX_REVISION_ROUNDS berstatus blocked', async () => {
+  const { ctx } = makeBaseCtx(async (req) => {
+    if (req.agentId === 'compliance') {
+      return makeResult('compliance', {
+        ...(FIXTURES.compliance as Record<string, unknown>),
+        verdict: 'revise',
+        issues: [{ severity: 'high', relatedAgent: 'scriptwriter', problem: 'Masalah', fix: 'Perbaiki' }],
+      });
+    }
+    return makeResult(req.agentId, fixtureFor(req.agentId));
+  });
+
+  const run = await runPipeline(
+    { topic: 'Uji revise mentok', targetPlatform: 'youtube_shorts', includeResearch: false },
+    ctx
+  );
+  assert.equal(run.status, 'blocked');
+});
+
+test('Pipeline (d) compliance tidak bisa di-skip', async () => {
+  const { ctx } = makeBaseCtx(async (req) => makeResult(req.agentId, fixtureFor(req.agentId)));
+  const initial = await runPipeline(
+    { topic: 'Uji skip compliance', targetPlatform: 'youtube_shorts', includeResearch: false },
+    ctx
+  );
+  await assert.rejects(
+    () => skipStep(initial, 'compliance', ctx),
+    /tidak dapat dilewati/
+  );
+  await assert.rejects(
+    () => skipStep(initial, 'scriptwriter', ctx),
+    /tidak dapat dilewati/
+  );
+});
+
+test('Pipeline (e) script dengan hook > 30s memicu gerbang QA naskah gagal & memblokir pipeline', async () => {
+  const badScriptFixture = {
+    ...(FIXTURES.scriptwriter as any),
+    script: [
+      {
+        sectionIndex: 0,
+        title: 'Hook Panjang',
+        durationSec: 35,
+        narration: 'Terlalu lama...',
+        onScreenText: 'Hook panjang',
+        visualCue: 'Scene 1',
+      },
+    ],
+  };
+
+  const { ctx } = makeBaseCtx(async (req) => {
+    if (req.agentId === 'scriptwriter') {
+      return makeResult('scriptwriter', badScriptFixture);
+    }
+    return makeResult(req.agentId, fixtureFor(req.agentId));
+  });
+
+  const run = await runPipeline(
+    { topic: 'Uji hook > 30s', targetPlatform: 'youtube_shorts', includeResearch: false },
+    ctx
+  );
+  assert.equal(run.status, 'blocked');
+  assert.equal(run.steps.compliance.status, 'failed');
+  assert.ok(run.steps.compliance.error?.includes('Durasi section pertama (hook)'));
+});
+

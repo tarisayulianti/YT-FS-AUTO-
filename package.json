@@ -7,16 +7,18 @@
     "node": ">=20.3"
   },
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "HOST=127.0.0.1 PORT=3000 tsx server.ts",
     "start": "tsx server.ts --prod",
     "build": "vite build && node scripts/check-dist.mjs",
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('server.js',{force:true});\"",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test server/serverCore.test.ts server/r3Security.test.ts server/n3Putaran4.test.ts server/boundary.test.ts server/finalVerification.test.ts shared/agentSchemas.test.ts src/agents/dependencies.test.ts src/agents/pipeline.test.ts src/config/modelAutoConfig.test.ts src/knowledge/transparency.test.ts src/style/localMetrics.test.ts src/style/mergeProfiles.test.ts src/state/persistence.test.ts src/state/store.test.ts src/state/n3Recovery.test.ts src/ui/r3Ui.test.tsx src/ui/finalVUi.test.tsx"
+    "test": "tsx --test server/serverCore.test.ts server/r3Security.test.ts server/n3Putaran4.test.ts server/boundary.test.ts server/finalVerification.test.ts server/tts.test.ts shared/agentSchemas.test.ts shared/edl.test.ts shared/renderQc.test.ts shared/ttsTimestamps.test.ts shared/workflowV2.test.ts src/agents/dependencies.test.ts src/agents/pipeline.test.ts src/config/modelAutoConfig.test.ts src/knowledge/transparency.test.ts src/style/localMetrics.test.ts src/style/mergeProfiles.test.ts src/state/persistence.test.ts src/state/store.test.ts src/state/n3Recovery.test.ts src/state/timelineEngine.test.ts src/ui/r3Ui.test.tsx src/ui/finalVUi.test.tsx src/ui/rakitVideo.test.tsx"
   },
   "dependencies": {
+    "@ffmpeg/core": "^0.12.10",
+    "@ffmpeg/ffmpeg": "^0.12.15",
     "@google/genai": "^3.6.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

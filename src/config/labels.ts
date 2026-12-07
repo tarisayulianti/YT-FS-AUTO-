@@ -94,6 +94,45 @@ export const LABELS: Record<string, string> = {
   output_invalid: 'Format Output Tidak Sesuai Skema',
   output_truncated: 'Output Model Terpotong',
   timeout: 'Batas Waktu Habis',
+
+  // EDL Track, Position, Attribution Source
+  video: 'Video',
+  image: 'Gambar',
+  voice: 'Voice / Narasi',
+  music: 'Musik',
+  sfx: 'SFX',
+  text: 'Teks Layar',
+  top: 'Atas',
+  center: 'Tengah',
+  bottom: 'Bawah',
+  run_history: 'Hasil Run Riwayat',
+  model_settings: 'Pengaturan Model Aktif',
+
+  // EDL Tahap 2: Motion, Color Grading, Font Weight, TTS
+  none: 'Normal (Tanpa Efek)',
+  zoom_in: 'Zoom Masuk (Ken Burns)',
+  zoom_out: 'Zoom Keluar',
+  pan_left: 'Geser Kamera ke Kiri',
+  pan_right: 'Geser Kamera ke Kanan',
+  warm: 'Hangat (Warm)',
+  cool: 'Sejuk (Cool)',
+  high_contrast: 'Kontras Tinggi',
+  muted: 'Redup / Sinematik',
+  bw: 'Hitam Putih (B&W)',
+  normal: 'Normal',
+  bold: 'Tebal (Bold)',
+  tts: 'Suara Narasi (TTS)',
+
+  // EDL Tahap 3: Format Video, QC Category & Verdict
+  '9:16': '9:16 Vertikal (Shorts / TikTok)',
+  '16:9': '16:9 Lanskap (YouTube)',
+  '1:1': '1:1 Persegi (Feed)',
+  resolution: 'Resolusi',
+  duration: 'Durasi',
+  subtitle: 'Subtitle',
+  PASS: 'PASS — Siap Ekspor',
+  'PASS WITH WARNINGS': 'PASS WITH WARNINGS — Perlu Perhatian',
+  REJECT: 'REJECT — Tidak Lolos QC',
 };
 
 export function label(enumValue: string | undefined | null): string {

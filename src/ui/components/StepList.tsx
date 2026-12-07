@@ -104,7 +104,7 @@ export const StepList: React.FC<StepListProps> = ({
                       <RotateCcw className="h-3 w-3" aria-hidden="true" />
                       <span>Ulangi</span>
                     </button>
-                    {stepId !== 'scriptwriter' && (
+                    {stepId !== 'scriptwriter' && stepId !== 'compliance' && (
                       <button
                         type="button"
                         onClick={() => onSkipStep(stepId)}

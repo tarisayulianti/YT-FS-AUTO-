@@ -13,11 +13,12 @@ import type {
   StepState,
   StyleProfile,
   StyleReference,
+  TtsConfig,
 } from '../../shared/schemas';
 import { isPipelineLocked } from '../agents/pipeline';
 import { PROFILE_PRESETS } from '../config/presets';
 import { DEFAULT_KNOWLEDGE } from '../knowledge/blocks';
-import { DEFAULT_MODEL_CONFIGS } from './defaults';
+import { DEFAULT_MODEL_CONFIGS, DEFAULT_TTS_CONFIG } from './defaults';
 import {
   clearLocalData,
   load,
@@ -34,6 +35,7 @@ export type ScreenId =
   | 'style'
   | 'ideas'
   | 'studio'
+  | 'assembly'
   | 'audit'
   | 'analytics'
   | 'knowledge'
@@ -79,6 +81,7 @@ export function buildDefaultState(): AppState {
     styleProfiles: [],
     styleReferences: [],
     modelConfigs: structuredClone(DEFAULT_MODEL_CONFIGS),
+    ttsConfig: structuredClone(DEFAULT_TTS_CONFIG),
     knowledge: structuredClone(DEFAULT_KNOWLEDGE),
     history: [],
     activeRun: null,
@@ -132,6 +135,7 @@ export function buildInitialState(): AppState {
     styleProfiles: saved?.styleProfiles ?? [],
     styleReferences: saved?.styleReferences ?? [],
     modelConfigs: mergedModels.configs,
+    ttsConfig: saved?.ttsConfig ?? structuredClone(DEFAULT_TTS_CONFIG),
     knowledge: mergeKnowledgeBlocks(saved?.knowledge, DEFAULT_KNOWLEDGE),
     history: saved?.history ?? [],
     activeRun: normalizeInterruptedRun(saved?.activeRun),
@@ -156,6 +160,7 @@ export type AppAction =
   | { type: 'DELETE_STYLE_PROFILE'; id: string }
   | { type: 'UPDATE_MODEL_CONFIG'; agentId: AgentModelConfig['agentId']; patch: Partial<AgentModelConfig> }
   | { type: 'SET_MODEL_CONFIGS'; configs: AgentModelConfig[] }
+  | { type: 'UPDATE_TTS_CONFIG'; patch: Partial<TtsConfig> }
   | { type: 'UPDATE_KNOWLEDGE_BLOCK'; id: string; patch: Partial<KnowledgeBlock> }
   | { type: 'SET_ACTIVE_RUN'; run: PipelineRun | null }
   | { type: 'UPDATE_ACTIVE_RUN_STEP'; stepId: PipelineStepId; state: StepState }
@@ -259,6 +264,16 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         changesSinceExport: state.changesSinceExport + 1,
       };
 
+    case 'UPDATE_TTS_CONFIG':
+      return {
+        ...state,
+        ttsConfig: {
+          ...(state.ttsConfig ?? DEFAULT_TTS_CONFIG),
+          ...action.patch,
+        },
+        changesSinceExport: state.changesSinceExport + 1,
+      };
+
     case 'UPDATE_KNOWLEDGE_BLOCK':
       return {
         ...state,
@@ -348,6 +363,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         styleProfiles: action.file.styleProfiles,
         styleReferences: action.file.styleReferences,
         modelConfigs: mergeModelConfigs(action.file.modelConfigs, DEFAULT_MODEL_CONFIGS),
+        ttsConfig: action.file.ttsConfig ?? structuredClone(DEFAULT_TTS_CONFIG),
         knowledge: mergeKnowledgeBlocks(action.file.knowledge, DEFAULT_KNOWLEDGE),
         history: action.file.history.slice(0, HISTORY_MAX),
         lastIdeas: action.file.lastIdeas,
@@ -374,6 +390,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           : {}),
         ...(kept.has('modelConfigs') && partial.modelConfigs
           ? { modelConfigs: mergeModelConfigs(partial.modelConfigs, DEFAULT_MODEL_CONFIGS) }
+          : {}),
+        ...(kept.has('ttsConfig') && partial.ttsConfig
+          ? { ttsConfig: partial.ttsConfig }
           : {}),
         ...(kept.has('knowledge') && partial.knowledge
           ? { knowledge: mergeKnowledgeBlocks(partial.knowledge, DEFAULT_KNOWLEDGE) }
@@ -563,6 +582,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     state.styleProfiles,
     state.styleReferences,
     state.modelConfigs,
+    state.ttsConfig,
     state.knowledge,
     state.history,
     state.activeRun,
@@ -650,6 +670,7 @@ export function extractPersistedSnapshot(state: AppState): PersistedAppData {
     styleProfiles: state.styleProfiles,
     styleReferences: state.styleReferences,
     modelConfigs: state.modelConfigs,
+    ttsConfig: state.ttsConfig,
     knowledge: state.knowledge,
     history: state.history,
     activeRun: state.activeRun,

@@ -13,6 +13,8 @@ import {
 
 const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
+const OPENROUTER_SPEECH_URL = 'https://openrouter.ai/api/v1/audio/speech';
+const MAX_TTS_AUDIO_BYTES = 15 * 1024 * 1024;
 
 interface OpenRouterResponseBody {
   choices?: Array<{
@@ -502,6 +504,471 @@ export async function callOpenRouterChat(
   }
 }
 
+export interface OpenRouterTtsParams {
+  model: string;
+  text: string;
+  voice?: string;
+  instructions?: string;
+  format?: 'mp3' | 'wav';
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface OpenRouterTtsResult {
+  audioBase64: string;
+  mimeType: string;
+  format: 'mp3' | 'wav';
+  latencyMs: number;
+}
+
+/**
+ * Bungkus data PCM 16-bit mono/linear (24kHz) dengan header RIFF WAVE 44-byte agar dapat diputar elemen <audio>.
+ */
+export function wrapPcm16AsWav(
+  pcmBytes: Uint8Array,
+  sampleRate = 24000,
+  numChannels = 1,
+  bitsPerSample = 16
+): Uint8Array {
+  const headerSize = 44;
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const wav = new Uint8Array(headerSize + pcmBytes.byteLength);
+  const view = new DataView(wav.buffer);
+
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      wav[offset + i] = str.charCodeAt(i);
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + pcmBytes.byteLength, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, pcmBytes.byteLength, true);
+  wav.set(pcmBytes, headerSize);
+  return wav;
+}
+
+function normalizeAudioMimeAndFormat(
+  rawContentType: string | null,
+  requestedFormat: 'mp3' | 'wav',
+  bytes: Uint8Array
+): { mimeType: string; format: 'mp3' | 'wav'; bytes: Uint8Array } {
+  const ct = (rawContentType ?? '').toLowerCase();
+  if (ct.includes('audio/pcm') || ct.includes('audio/l16') || ct.includes('pcm16')) {
+    const rateMatch = ct.match(/rate=(\d+)/);
+    const rate = rateMatch ? Number.parseInt(rateMatch[1], 10) : 24000;
+    const wavBytes = wrapPcm16AsWav(bytes, Number.isFinite(rate) && rate > 0 ? rate : 24000);
+    return { mimeType: 'audio/wav', format: 'wav', bytes: wavBytes };
+  }
+  if (ct.includes('audio/wav') || ct.includes('audio/x-wav') || ct.includes('audio/wave')) {
+    return { mimeType: 'audio/wav', format: 'wav', bytes };
+  }
+  if (ct.includes('audio/mpeg') || ct.includes('audio/mp3')) {
+    return { mimeType: 'audio/mpeg', format: 'mp3', bytes };
+  }
+  // Deteksi header RIFF WAVE pada byte mentah
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46
+  ) {
+    return { mimeType: 'audio/wav', format: 'wav', bytes };
+  }
+  return {
+    mimeType: requestedFormat === 'wav' ? 'audio/wav' : 'audio/mpeg',
+    format: requestedFormat,
+    bytes,
+  };
+}
+
+function mapOpenRouterCatchError(err: unknown, isCallerAborted: () => boolean): ProviderCallError {
+  if (err instanceof ProviderCallError) return err;
+  if (isCallerAborted()) {
+    return new ProviderCallError('timeout', 499, 'Permintaan TTS ke OpenRouter dibatalkan.', false, {
+      errorKind: 'local_timeout',
+      errorName: 'AbortError',
+    });
+  }
+  const errorName = err instanceof Error ? err.name : typeof err;
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const causeCode = extractCauseCode(err);
+  if (
+    errorName === 'AbortError' ||
+    errorName === 'TimeoutError' ||
+    (causeCode && TIMEOUT_ERROR_CODES.has(causeCode))
+  ) {
+    return new ProviderCallError(
+      'timeout',
+      504,
+      'Permintaan TTS ke OpenRouter melewati batas waktu lokal (timeout).',
+      false,
+      {
+        errorKind: 'local_timeout',
+        errorName,
+        ...(causeCode ? { upstreamCode: causeCode } : {}),
+      }
+    );
+  }
+  if (
+    (causeCode && NETWORK_ERROR_CODES.has(causeCode)) ||
+    /\b(fetch failed|networkerror|network error|econnreset|econnrefused|enotfound|ehostunreach|enetunreach|eai_again|socket hang up)\b/i.test(
+      rawMessage
+    )
+  ) {
+    return new ProviderCallError(
+      'provider_error',
+      502,
+      'Gagal terhubung ke layanan TTS OpenRouter karena gangguan jaringan.',
+      false,
+      {
+        errorKind: 'network_error',
+        errorName,
+        ...(causeCode ? { upstreamCode: causeCode } : {}),
+        sanitizedMessage: sanitizeErrorMessage(err),
+      }
+    );
+  }
+  return new ProviderCallError(
+    'provider_error',
+    502,
+    `Gagal menghubungi TTS OpenRouter: ${sanitizeErrorMessage(err)}`,
+    false,
+    {
+      errorKind: 'provider_error',
+      errorName,
+      sanitizedMessage: sanitizeErrorMessage(err),
+    }
+  );
+}
+
+/**
+ * Menghasilkan audio narasi TTS melalui provider OpenRouter:
+ * 1) Mengirim permintaan ke endpoint resmi OpenRouter `/api/v1/audio/speech`
+ * 2) Jika model hanya mendukung jalur chat audio modality (mis. 404/405), fallback ke `/api/v1/chat/completions`
+ *    dengan `modalities: ['text', 'audio']` dan mengekstrak audio base64 (JSON atau SSE chunk).
+ */
+export async function callOpenRouterTts(
+  params: OpenRouterTtsParams,
+  fetchFn: typeof fetch = fetch
+): Promise<OpenRouterTtsResult> {
+  const apiKey = getEnv().openrouterApiKey;
+  if (!apiKey) {
+    throw new ProviderCallError(
+      'capability_missing',
+      400,
+      'OPENROUTER_API_KEY belum terkonfigurasi di server.',
+      false
+    );
+  }
+
+  const model = params.model.trim();
+  const text = params.text.trim();
+  if (!model) {
+    throw new ProviderCallError(
+      'invalid_request',
+      400,
+      'Model TTS OpenRouter belum dipilih di Pengaturan Model.',
+      false
+    );
+  }
+  if (!text) {
+    throw new ProviderCallError(
+      'invalid_request',
+      400,
+      'Teks narasi untuk TTS tidak boleh kosong.',
+      false
+    );
+  }
+
+  if (params.signal?.aborted) {
+    throw new ProviderCallError('timeout', 499, 'Permintaan TTS ke OpenRouter dibatalkan.', false, {
+      errorKind: 'local_timeout',
+      errorName: 'AbortError',
+    });
+  }
+
+  const voice = params.voice?.trim() || 'alloy';
+  const requestedFormat: 'mp3' | 'wav' = params.format === 'wav' ? 'wav' : 'mp3';
+  const timeoutMs = params.timeoutMs ?? 45_000;
+  const { signal, cleanup, isCallerAborted } = combineAbortSignals(params.signal, timeoutMs);
+  const start = Date.now();
+
+  try {
+    const speechBody: Record<string, unknown> = {
+      model,
+      input: text,
+      voice,
+      response_format: requestedFormat,
+    };
+    if (params.instructions?.trim()) {
+      speechBody.instructions = params.instructions.trim();
+    }
+
+    const speechRes = await fetchFn(OPENROUTER_SPEECH_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(speechBody),
+      signal,
+    });
+
+    if (
+      speechRes.status === 401 ||
+      speechRes.status === 402 ||
+      speechRes.status === 403 ||
+      speechRes.status === 429 ||
+      speechRes.status >= 500
+    ) {
+      const retryAfterMs =
+        speechRes.status === 429
+          ? parseRetryAfterMs(speechRes.headers.get('retry-after'))
+          : undefined;
+      throw mapOpenRouterHttpError(speechRes.status, '', undefined, retryAfterMs);
+    }
+
+    if (speechRes.ok) {
+      const contentType = speechRes.headers.get('content-type') ?? '';
+      if (contentType.includes('application/json')) {
+        const rawJsonText = await speechRes.text();
+        let parsed: {
+          error?: { message?: string; code?: number | string };
+          audio?: string;
+          data?: string;
+        } | null = null;
+        try {
+          parsed = JSON.parse(rawJsonText);
+        } catch {
+          parsed = null;
+        }
+        if (parsed?.error) {
+          throw mapOpenRouterHttpError(
+            speechRes.status,
+            sanitizeErrorMessage(parsed.error.message || rawJsonText, 200),
+            parsed.error.code
+          );
+        }
+        const b64 = parsed?.audio || parsed?.data || '';
+        if (!b64) {
+          throw new ProviderCallError(
+            'provider_error',
+            502,
+            'Endpoint TTS OpenRouter mengembalikan JSON tanpa data audio.',
+            false
+          );
+        }
+        const buf = Buffer.from(b64, 'base64');
+        if (buf.byteLength === 0 || buf.byteLength > MAX_TTS_AUDIO_BYTES) {
+          throw new ProviderCallError(
+            'provider_error',
+            502,
+            'Data audio TTS yang diterima kosong atau melebihi batas ukuran 15 MB.',
+            false
+          );
+        }
+        const norm = normalizeAudioMimeAndFormat(null, requestedFormat, buf);
+        return {
+          audioBase64: Buffer.from(norm.bytes).toString('base64'),
+          mimeType: norm.mimeType,
+          format: norm.format,
+          latencyMs: Date.now() - start,
+        };
+      }
+
+      const rawArrayBuffer = await speechRes.arrayBuffer();
+      if (rawArrayBuffer.byteLength === 0) {
+        throw new ProviderCallError(
+          'provider_error',
+          502,
+          'Respons audio TTS dari OpenRouter kosong (0 byte).',
+          false
+        );
+      }
+      if (rawArrayBuffer.byteLength > MAX_TTS_AUDIO_BYTES) {
+        throw new ProviderCallError(
+          'payload_too_large',
+          413,
+          'Ukuran file audio TTS dari OpenRouter melebihi batas 15 MB.',
+          false
+        );
+      }
+      const norm = normalizeAudioMimeAndFormat(
+        contentType,
+        requestedFormat,
+        new Uint8Array(rawArrayBuffer)
+      );
+      return {
+        audioBase64: Buffer.from(norm.bytes).toString('base64'),
+        mimeType: norm.mimeType,
+        format: norm.format,
+        latencyMs: Date.now() - start,
+      };
+    }
+
+    // Jika endpoint /audio/speech belum mendukung model tertentu (404 / 405), coba fallback chat/completions audio modality
+    const speechErrRaw = await speechRes.text();
+    let speechErrSnippet = speechErrRaw;
+    try {
+      const parsedErr = JSON.parse(speechErrRaw) as { error?: { message?: string } };
+      if (parsedErr?.error?.message) speechErrSnippet = parsedErr.error.message;
+    } catch {
+      // Gunakan raw snippet
+    }
+    const cleanSpeechSnippet = sanitizeErrorMessage(speechErrSnippet, 200);
+
+    const shouldTryChatAudioFallback = speechRes.status === 404 || speechRes.status === 405;
+    if (!shouldTryChatAudioFallback) {
+      throw mapOpenRouterHttpError(speechRes.status, cleanSpeechSnippet);
+    }
+
+    const systemInstruction = params.instructions?.trim()
+      ? `Bacakan teks berikut secara persis tanpa menambah komentar. Arahan suara: ${params.instructions.trim()}`
+      : 'Bacakan teks pengguna berikut secara persis tanpa menambah komentar.';
+
+    const chatPayload = {
+      model,
+      modalities: ['text', 'audio'],
+      audio: {
+        voice,
+        format: requestedFormat === 'wav' ? 'pcm16' : 'mp3',
+      },
+      messages: [
+        { role: 'system', content: systemInstruction },
+        { role: 'user', content: text },
+      ],
+    };
+
+    const chatRes = await fetchFn(OPENROUTER_CHAT_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(chatPayload),
+      signal,
+    });
+
+    if (
+      chatRes.status === 401 ||
+      chatRes.status === 402 ||
+      chatRes.status === 403 ||
+      chatRes.status === 429 ||
+      chatRes.status >= 500
+    ) {
+      const retryAfterMs =
+        chatRes.status === 429 ? parseRetryAfterMs(chatRes.headers.get('retry-after')) : undefined;
+      throw mapOpenRouterHttpError(chatRes.status, '', undefined, retryAfterMs);
+    }
+
+    const chatRaw = await chatRes.text();
+    let chatData: {
+      error?: { message?: string; code?: number | string };
+      choices?: Array<{
+        message?: { audio?: { data?: string; format?: string } };
+      }>;
+    } | null = null;
+
+    if (chatRaw.trim().length > 0) {
+      try {
+        chatData = JSON.parse(chatRaw);
+      } catch {
+        chatData = null;
+      }
+    }
+
+    if (!chatRes.ok || chatData?.error) {
+      const snippet = sanitizeErrorMessage(
+        chatData?.error?.message || chatRaw || cleanSpeechSnippet || 'Model tidak mendukung output audio.',
+        200
+      );
+      throw mapOpenRouterHttpError(
+        !chatRes.ok ? chatRes.status : 502,
+        snippet,
+        chatData?.error?.code
+      );
+    }
+
+    let b64Chunks = chatData?.choices?.[0]?.message?.audio?.data ?? '';
+    let detectedFormat = chatData?.choices?.[0]?.message?.audio?.format ?? '';
+
+    // Dukungan SSE delta.audio.data bila gateway mengembalikan event-stream
+    if (!b64Chunks && chatRaw.includes('data:')) {
+      const parts: string[] = [];
+      for (const line of chatRaw.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        const jsonPart = line.slice(5).trim();
+        if (!jsonPart || jsonPart === '[DONE]') continue;
+        try {
+          const ev = JSON.parse(jsonPart) as {
+            choices?: Array<{ delta?: { audio?: { data?: string; format?: string } } }>;
+          };
+          const chunk = ev.choices?.[0]?.delta?.audio?.data;
+          if (chunk) parts.push(chunk);
+          if (!detectedFormat && ev.choices?.[0]?.delta?.audio?.format) {
+            detectedFormat = ev.choices[0].delta.audio.format;
+          }
+        } catch {
+          // Lewati baris SSE non-JSON
+        }
+      }
+      b64Chunks = parts.join('');
+    }
+
+    if (!b64Chunks) {
+      throw new ProviderCallError(
+        'provider_error',
+        502,
+        `Model OpenRouter "${model}" tidak mengembalikan data audio TTS. Pilih model TTS atau model dengan output audio pada Pengaturan Model.`,
+        false
+      );
+    }
+
+    const decoded = Buffer.from(b64Chunks, 'base64');
+    if (decoded.byteLength === 0 || decoded.byteLength > MAX_TTS_AUDIO_BYTES) {
+      throw new ProviderCallError(
+        'provider_error',
+        502,
+        'Data audio TTS yang diterima kosong atau melebihi batas ukuran 15 MB.',
+        false
+      );
+    }
+
+    const hintMime =
+      detectedFormat === 'pcm16'
+        ? 'audio/pcm'
+        : detectedFormat === 'wav'
+        ? 'audio/wav'
+        : detectedFormat === 'mp3'
+        ? 'audio/mpeg'
+        : null;
+    const norm = normalizeAudioMimeAndFormat(hintMime, requestedFormat, decoded);
+    return {
+      audioBase64: Buffer.from(norm.bytes).toString('base64'),
+      mimeType: norm.mimeType,
+      format: norm.format,
+      latencyMs: Date.now() - start,
+    };
+  } catch (err) {
+    throw mapOpenRouterCatchError(err, isCallerAborted);
+  } finally {
+    cleanup();
+  }
+}
+
 export const openrouterProvider: LLMProvider = {
   id: 'openrouter',
   name: 'OpenRouter (Belum Teruji)',
@@ -658,6 +1125,7 @@ export async function fetchOpenRouterModels(
         isFree,
         ...(contextLength !== undefined ? { contextLength } : {}),
         ...(inputMods && inputMods.length > 0 ? { inputModalities: inputMods } : {}),
+        ...(outputMods && outputMods.length > 0 ? { outputModalities: outputMods } : {}),
         ...(supportsStructuredOutput !== undefined ? { supportsStructuredOutput } : {}),
         ...(parsePricePerMillion(item.pricing?.prompt) !== undefined
           ? { promptPricePerMillion: parsePricePerMillion(item.pricing?.prompt) }
