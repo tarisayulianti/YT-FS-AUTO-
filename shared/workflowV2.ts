@@ -42,10 +42,15 @@ export interface WorkflowV2Stage3Options {
   hasMetadata?: boolean;
   shortsQaStatus?: 'pass' | 'fail' | null;
   analyticsCount?: number;
+  nicheThresholds?: NicheValidationThresholds;
 }
 
 import type { PipelineRun, ChannelProfile } from './schemas';
-import { NICHE_VALIDATION_THRESHOLDS_CONFIG, isNicheValidationConfigured } from './nicheValidationConfig';
+import {
+  NICHE_VALIDATION_THRESHOLDS_CONFIG,
+  isNicheValidationConfigured,
+  type NicheValidationThresholds,
+} from './nicheValidationConfig';
 
 export function mapPipelineToWorkflowV2(
   run?: PipelineRun | null,
@@ -56,7 +61,8 @@ export function mapPipelineToWorkflowV2(
   stage3?: WorkflowV2Stage3Options
 ): WorkflowStepV2[] {
   const profileConfigured = Boolean(profile && profile.niche?.trim());
-  const nicheConfigured = isNicheValidationConfigured(NICHE_VALIDATION_THRESHOLDS_CONFIG);
+  const thresholds = stage3?.nicheThresholds ?? NICHE_VALIDATION_THRESHOLDS_CONFIG;
+  const nicheConfigured = isNicheValidationConfigured(thresholds);
   const qcBlocked = qcVerdict === 'REJECT';
 
   const getStepState = (stepId: string): WorkflowStepStatusV2 => {
@@ -81,7 +87,9 @@ export function mapPipelineToWorkflowV2(
         break;
       case 'niche_validation':
         status = nicheConfigured ? 'pass' : 'not-configured';
-        detail = nicheConfigured ? 'Ambang validasi terisi' : 'Belum dikonfigurasi (TODO)';
+        detail = nicheConfigured
+          ? `Shorts: APV >= ${thresholds.minApvPct}%, Retensi 3-5s >= ${thresholds.minRetentionEarlyPct}%, Kompetisi <= ${thresholds.maxCompetitionScore}`
+          : 'Belum dikonfigurasi (TODO)';
         break;
       case 'researcher':
         status = run?.input.includeResearch ? getStepState('researcher') : 'skipped';

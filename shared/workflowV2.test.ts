@@ -63,8 +63,23 @@ test('Workflow v2 registers all steps including Stage 3 (draft/final title, meta
   const steps = mapPipelineToWorkflowV2(null, baseProfile, false, false, null);
   assert.equal(steps.length, WORKFLOW_V2_STEPS_DEFINITION.length);
   assert.equal(steps[0].status, 'pass'); // setup_channel
-  assert.equal(steps[1].status, 'not-configured'); // niche_validation
-  assert.equal(isWorkflowBlocked(steps), true);
+  assert.equal(steps[1].status, 'pass'); // niche_validation (Shorts 30/60/90)
+  assert.ok(steps[1].detail?.includes('Shorts'));
+  assert.ok(steps[1].detail?.includes('30'));
+  assert.ok(steps[1].detail?.includes('60'));
+  assert.ok(steps[1].detail?.includes('90'));
+  assert.equal(isWorkflowBlocked(steps), false);
+
+  const unconfiguredSteps = mapPipelineToWorkflowV2(null, baseProfile, false, false, null, {
+    nicheThresholds: {
+      minApvPct: 30,
+      minRetentionEarlyPct: null,
+      maxCompetitionScore: 90,
+    },
+  });
+  assert.equal(unconfiguredSteps[1].status, 'not-configured');
+  assert.equal(unconfiguredSteps[1].detail, 'Belum dikonfigurasi (TODO)');
+  assert.equal(isWorkflowBlocked(unconfiguredSteps), true);
 });
 
 test('Workflow v2 marks QC REJECT as fail and blocks upload_metadata, shorts_qa, export_center, publish_ready', () => {

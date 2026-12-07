@@ -133,6 +133,7 @@ test('Langkah 4 & 14: Draft judul+thumbnail menghasilkan 3-5 opsi dan ringkasan 
       impressions: 50000,
       ctrPercent: 3.8,
       avgViewPercent: 52.0,
+      retentionEarlyPercent: 68.5,
       durationSec: 42,
     },
   ];
@@ -141,6 +142,8 @@ test('Langkah 4 & 14: Draft judul+thumbnail menghasilkan 3-5 opsi dan ringkasan 
   assert.equal(analyticsSummary.batchMode, 'catat_saja');
   assert.equal(analyticsSummary.blockingThresholdsActive, false);
   assert.equal(analyticsSummary.totalVideos, 2);
+  assert.equal(analyticsSummary.averages.retentionEarlyPercent, 68.5);
+  assert.equal(analyticsSummary.averages.retention30sPercent, 72);
   assert.equal(analyticsSummary.topPerformer?.title, 'Rahasia Jam Atom Cesium');
 
   // Langkah 4 sebelum naskah: hasilkan 3-5 opsi judul + konsep thumbnail
@@ -198,6 +201,8 @@ test('Langkah 4 & 14: Draft judul+thumbnail menghasilkan 3-5 opsi dan ringkasan 
   assert.equal(run.status, 'completed');
   const expectedPromptDigest = formatAnalyticsSummaryForPrompt(analyticsSummary);
   assert.ok(expectedPromptDigest);
+  assert.ok(expectedPromptDigest.includes('Retensi 3-5s=68.5%'));
+  assert.ok(expectedPromptDigest.includes('Retensi 30s=72%'));
   assert.equal(capturedResearcherInput?.analyticsSummary, expectedPromptDigest);
   assert.equal(capturedScriptwriterInput?.analyticsSummary, expectedPromptDigest);
   assert.deepEqual(capturedScriptwriterInput?.draftTitleThumbnail, brief);

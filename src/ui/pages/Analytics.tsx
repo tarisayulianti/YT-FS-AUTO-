@@ -55,7 +55,7 @@ export const Analytics: React.FC = () => {
   const [entryImpressions, setEntryImpressions] = useState('0');
   const [entryCtr, setEntryCtr] = useState('0');
   const [entryApv, setEntryApv] = useState('0');
-  const [entryRet30, setEntryRet30] = useState('');
+  const [entryRetEarly, setEntryRetEarly] = useState('');
   const [entryDurationSec, setEntryDurationSec] = useState('45');
   const [entryNotes, setEntryNotes] = useState('');
   const [loopFormError, setLoopFormError] = useState<string | null>(null);
@@ -79,7 +79,7 @@ export const Analytics: React.FC = () => {
       impressions: Number.parseFloat(entryImpressions) || 0,
       ctrPercent: Number.parseFloat(entryCtr) || 0,
       avgViewPercent: Number.parseFloat(entryApv) || 0,
-      retention30sPercent: entryRet30.trim() ? Number.parseFloat(entryRet30) : undefined,
+      retentionEarlyPercent: entryRetEarly.trim() ? Number.parseFloat(entryRetEarly) : undefined,
       durationSec: Math.max(1, Number.parseFloat(entryDurationSec) || 45),
       notes: entryNotes.trim() || undefined,
     });
@@ -358,8 +358,8 @@ export const Analytics: React.FC = () => {
                 <input id="loop-apv" type="number" min={0} max={100} step={0.1} value={entryApv} onChange={(e) => setEntryApv(e.target.value)} className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100" />
               </div>
               <div className="space-y-1">
-                <label htmlFor="loop-ret30" className="block text-[11px] text-slate-300">Retensi 30s (%)</label>
-                <input id="loop-ret30" type="number" min={0} max={100} step={0.1} value={entryRet30} onChange={(e) => setEntryRet30(e.target.value)} placeholder="Opsional" className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100" />
+                <label htmlFor="loop-ret-early" className="block text-[11px] text-slate-300">Retensi 3-5 dtk (%)</label>
+                <input id="loop-ret-early" type="number" min={0} max={100} step={0.1} value={entryRetEarly} onChange={(e) => setEntryRetEarly(e.target.value)} placeholder="Opsional" className="w-full rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100" />
               </div>
               <div className="space-y-1">
                 <label htmlFor="loop-dur" className="block text-[11px] text-slate-300">Durasi (dtk)</label>
@@ -404,6 +404,7 @@ export const Analytics: React.FC = () => {
                       <p className="font-medium text-slate-100 truncate">{item.title}</p>
                       <p className="font-mono text-[11px] text-slate-400">
                         {label(item.platform)} · {item.views.toLocaleString('id-ID')} views · CTR {item.ctrPercent}% · APV {item.avgViewPercent}%
+                        {item.retentionEarlyPercent !== undefined ? ` · 3-5s ${item.retentionEarlyPercent}%` : ''}
                         {item.retention30sPercent !== undefined ? ` · 30s ${item.retention30sPercent}%` : ''}
                       </p>
                     </div>
