@@ -15,6 +15,11 @@ import type {
   StyleReference,
   TtsConfig,
 } from '../../shared/schemas';
+import type { VideoAnalyticsEntry } from '../../shared/analyticsLoop';
+import {
+  applyFinalTitleToHistoryEntry,
+  type ThumbnailConceptDraft,
+} from '../../shared/titleThumbnail';
 import { isPipelineLocked } from '../agents/pipeline';
 import { PROFILE_PRESETS } from '../config/presets';
 import { DEFAULT_KNOWLEDGE } from '../knowledge/blocks';
@@ -84,6 +89,7 @@ export function buildDefaultState(): AppState {
     ttsConfig: structuredClone(DEFAULT_TTS_CONFIG),
     knowledge: structuredClone(DEFAULT_KNOWLEDGE),
     history: [],
+    analyticsEntries: [],
     activeRun: null,
     lastIdeas: undefined,
     lastAudit: undefined,
@@ -138,6 +144,7 @@ export function buildInitialState(): AppState {
     ttsConfig: saved?.ttsConfig ?? structuredClone(DEFAULT_TTS_CONFIG),
     knowledge: mergeKnowledgeBlocks(saved?.knowledge, DEFAULT_KNOWLEDGE),
     history: saved?.history ?? [],
+    analyticsEntries: saved?.analyticsEntries ?? [],
     activeRun: normalizeInterruptedRun(saved?.activeRun),
     lastIdeas: saved?.lastIdeas,
     lastAudit: saved?.lastAudit,
@@ -167,6 +174,15 @@ export type AppAction =
   | { type: 'UPSERT_HISTORY'; entry: HistoryEntry }
   | { type: 'DELETE_HISTORY'; id: string }
   | { type: 'UPDATE_HISTORY_SELECTION'; id: string; selection: { titleIndex: number; hookIndex: number } }
+  | {
+      type: 'UPDATE_HISTORY_FINAL_TITLE';
+      id: string;
+      title: string;
+      selectionIndex?: number;
+      thumbnailConcept?: ThumbnailConceptDraft;
+    }
+  | { type: 'ADD_ANALYTICS_ENTRY'; entry: VideoAnalyticsEntry }
+  | { type: 'DELETE_ANALYTICS_ENTRY'; id: string }
   | { type: 'SET_LAST_IDEAS'; result: AgentResult }
   | { type: 'SET_LAST_AUDIT'; result: AgentResult }
   | { type: 'SET_LAST_ANALYSIS'; result: AgentResult }
@@ -327,6 +343,44 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         changesSinceExport: state.changesSinceExport + 1,
       };
 
+    case 'UPDATE_HISTORY_FINAL_TITLE': {
+      let updatedRun: PipelineRun | null = state.activeRun;
+      const nextHistory = state.history.map((h) => {
+        if (h.id !== action.id) return h;
+        const nextEntry = applyFinalTitleToHistoryEntry(h, {
+          title: action.title,
+          selectionIndex: action.selectionIndex,
+          thumbnailConcept: action.thumbnailConcept,
+        });
+        if (updatedRun && updatedRun.id === h.id) {
+          updatedRun = nextEntry.run;
+        }
+        return nextEntry;
+      });
+      return {
+        ...state,
+        history: nextHistory,
+        activeRun: updatedRun,
+        changesSinceExport: state.changesSinceExport + 1,
+      };
+    }
+
+    case 'ADD_ANALYTICS_ENTRY': {
+      const filtered = (state.analyticsEntries ?? []).filter((e) => e.id !== action.entry.id);
+      return {
+        ...state,
+        analyticsEntries: [action.entry, ...filtered].slice(0, 50),
+        changesSinceExport: state.changesSinceExport + 1,
+      };
+    }
+
+    case 'DELETE_ANALYTICS_ENTRY':
+      return {
+        ...state,
+        analyticsEntries: (state.analyticsEntries ?? []).filter((e) => e.id !== action.id),
+        changesSinceExport: state.changesSinceExport + 1,
+      };
+
     case 'SET_LAST_IDEAS':
       return {
         ...state,
@@ -366,6 +420,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         ttsConfig: action.file.ttsConfig ?? structuredClone(DEFAULT_TTS_CONFIG),
         knowledge: mergeKnowledgeBlocks(action.file.knowledge, DEFAULT_KNOWLEDGE),
         history: action.file.history.slice(0, HISTORY_MAX),
+        analyticsEntries: action.file.analyticsEntries ?? [],
         lastIdeas: action.file.lastIdeas,
         lastAudit: action.file.lastAudit,
         lastAnalysis: action.file.lastAnalysis,
@@ -399,6 +454,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           : {}),
         ...(kept.has('history') && partial.history
           ? { history: partial.history.slice(0, HISTORY_MAX) }
+          : {}),
+        ...(kept.has('analyticsEntries') && partial.analyticsEntries
+          ? { analyticsEntries: partial.analyticsEntries.slice(0, 50) }
           : {}),
         ...(kept.has('lastIdeas') ? { lastIdeas: partial.lastIdeas } : {}),
         ...(kept.has('lastAudit') ? { lastAudit: partial.lastAudit } : {}),
@@ -585,6 +643,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     state.ttsConfig,
     state.knowledge,
     state.history,
+    state.analyticsEntries,
     state.activeRun,
     state.lastIdeas,
     state.lastAudit,
@@ -673,6 +732,7 @@ export function extractPersistedSnapshot(state: AppState): PersistedAppData {
     ttsConfig: state.ttsConfig,
     knowledge: state.knowledge,
     history: state.history,
+    analyticsEntries: state.analyticsEntries ?? [],
     activeRun: state.activeRun,
     lastIdeas: state.lastIdeas,
     lastAudit: state.lastAudit,

@@ -23,6 +23,10 @@ import {
   type StyleReference,
   type TtsConfig,
 } from '../../shared/schemas';
+import {
+  VideoAnalyticsEntrySchema,
+  type VideoAnalyticsEntry,
+} from '../../shared/analyticsLoop';
 import { label } from '../config/labels';
 import { clearTimelineState } from './timelineEngine';
 import { clearAllAssets } from './assetManager';
@@ -41,6 +45,7 @@ export interface PersistedAppData {
   ttsConfig?: TtsConfig;
   knowledge: KnowledgeBlock[];
   history: HistoryEntry[];
+  analyticsEntries?: VideoAnalyticsEntry[];
   activeRun: PipelineRun | null;
   lastIdeas?: AgentResult;
   lastAudit?: AgentResult;
@@ -533,6 +538,7 @@ export function load(): { data: Partial<PersistedAppData> | null; warning?: stri
     }
 
     trySection('activeRun', 'Run Aktif', PipelineRunSchema.nullable());
+    trySection('analyticsEntries', 'Loop Analitik', z.array(VideoAnalyticsEntrySchema).max(50));
     trySection('lastIdeas', 'Hasil Riset Terakhir', AgentResultSchema);
     trySection('lastAudit', 'Hasil Audit Terakhir', AgentResultSchema);
     trySection('lastAnalysis', 'Hasil Analitik Terakhir', AgentResultSchema);
@@ -588,6 +594,7 @@ export function buildRawExportPayload(data: PersistedAppData): RawExportPayload 
     ...(data.ttsConfig ? { ttsConfig: data.ttsConfig } : {}),
     knowledge: data.knowledge,
     history: normalizedHistory,
+    ...(data.analyticsEntries?.length ? { analyticsEntries: data.analyticsEntries.slice(0, 50) } : {}),
     ...(data.lastIdeas ? { lastIdeas: data.lastIdeas } : {}),
     ...(data.lastAudit ? { lastAudit: data.lastAudit } : {}),
     ...(data.lastAnalysis ? { lastAnalysis: data.lastAnalysis } : {}),
@@ -688,6 +695,18 @@ function parseRecoveryExport(rec: Record<string, unknown>):
   tryRecoveryArray('knowledge', 'Blok Pengetahuan', KnowledgeBlockSchema, 32);
   tryRecoveryArray('history', 'Riwayat Run', HistoryEntrySchema, HISTORY_MAX);
 
+  if (Array.isArray(rec.analyticsEntries)) {
+    const validAnalytics: VideoAnalyticsEntry[] = [];
+    for (const item of rec.analyticsEntries) {
+      const checked = VideoAnalyticsEntrySchema.safeParse(item);
+      if (checked.success) validAnalytics.push(checked.data);
+    }
+    if (rec.analyticsEntries.length === 0 || validAnalytics.length > 0) {
+      partialData.analyticsEntries = validAnalytics.slice(0, 50);
+      keptSections.push('analyticsEntries');
+    }
+  }
+
   const tryRecoveryOptional = (
     key: 'lastIdeas' | 'lastAudit' | 'lastAnalysis',
     labelName: string
@@ -738,6 +757,7 @@ function parseRecoveryExport(rec: Record<string, unknown>):
     ...(partialData.ttsConfig ? { ttsConfig: partialData.ttsConfig } : {}),
     knowledge: partialData.knowledge ?? [],
     history: partialData.history ?? [],
+    ...(partialData.analyticsEntries?.length ? { analyticsEntries: partialData.analyticsEntries } : {}),
     ...(partialData.lastIdeas ? { lastIdeas: partialData.lastIdeas } : {}),
     ...(partialData.lastAudit ? { lastAudit: partialData.lastAudit } : {}),
     ...(partialData.lastAnalysis ? { lastAnalysis: partialData.lastAnalysis } : {}),

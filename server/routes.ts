@@ -19,11 +19,7 @@ import {
   consumeModelCall,
   DailyCapError,
   getDailyCallUsage,
-  handleAccessLogout,
-  handleAccessStatus,
-  handleAccessVerify,
   rateLimiter,
-  requireAppAccess,
   strictRateLimiter,
 } from './auth';
 import { extractSafeErrorLogMeta, logCall } from './logger';
@@ -139,18 +135,12 @@ export function registerRoutes(app: Express): void {
     next();
   });
 
-  // Urutan pemrosesan: Rate Limit -> Health & Access -> Auth Gate -> Validasi -> Eksekusi
+  // Urutan pemrosesan: Rate Limit -> Health -> Validasi -> Eksekusi
   api.use(rateLimiter);
 
   api.get('/healthz', (_req: Request, res: Response) => {
     res.json({ ok: true });
   });
-
-  api.get('/access/status', handleAccessStatus);
-  api.post('/access/verify', handleAccessVerify);
-  api.post('/access/logout', handleAccessLogout);
-
-  api.use(requireAppAccess);
 
   api.get('/providers/status', (_req: Request, res: Response) => {
     const usage = getDailyCallUsage();

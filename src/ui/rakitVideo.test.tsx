@@ -336,21 +336,19 @@ test('RakitVideo terintegrasi di AppShell, menampilkan modelConfigs + Pengetahua
   }
 });
 
-test('App tetap menutup Rakit Video di balik AccessGate saat server meminta autentikasi', async () => {
+test('App terbuka langsung ke antarmuka utama tanpa AccessGate', async () => {
   const g = globalThis as unknown as Record<string, unknown>;
   const prevFetch = g.fetch;
-  g.fetch = async (url: string | URL | Request) => {
-    const u = String(url);
-    if (u.includes('/api/access/status')) {
-      return new Response(JSON.stringify({ gateEnabled: true, authenticated: false }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    return new Response(JSON.stringify({ error: { code: 'unauthorized', message: '401' } }), {
-      status: 401,
-    });
-  };
+  g.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        providers: [],
+        dailyCallsUsed: 0,
+        dailyCallCap: 300,
+        nousOAuthEnabled: false,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
 
   const harness = renderInDom(React.createElement(App));
   try {
@@ -358,8 +356,9 @@ test('App tetap menutup Rakit Video di balik AccessGate saat server meminta aute
       await new Promise((r) => setTimeout(r, 25));
     });
     const gate = harness.rootEl.querySelector('[data-testid="access-gate"]');
-    assert.ok(gate, 'AccessGate wajib memblokir akses sebelum halaman apa pun dirender');
-    assert.equal(harness.rootEl.textContent?.includes('Timeline Multitrack EDL'), false);
+    assert.equal(gate, null, 'AccessGate tidak boleh muncul karena sudah dihapus');
+    assert.ok(harness.rootEl.querySelector('main'), 'Antarmuka utama harus langsung tampil');
+    assert.equal(harness.rootEl.textContent?.includes('Masukkan kode akses studio'), false);
   } finally {
     harness.cleanup();
     g.fetch = prevFetch;

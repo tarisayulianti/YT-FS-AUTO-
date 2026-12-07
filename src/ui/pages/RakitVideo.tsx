@@ -7,9 +7,11 @@ import {
   BookOpen,
   Captions,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FileJson,
+  FileText,
   Film,
   Image as ImageIcon,
   Layers,
@@ -74,6 +76,7 @@ import {
 } from '../../../shared/edl';
 import {
   applyQcAutoFixToEdl,
+  evaluateFinalQaBlocking,
   runRenderedVideoQc,
   validateRenderedOutput,
   type QcFinding,
@@ -88,6 +91,10 @@ import {
   TTS_TIMESTAMP_ESTIMATE_LABEL,
   computeSentenceTimestamps,
 } from '../../../shared/ttsTimestamps';
+import type { PackagingOutput, ScriptwriterOutput } from '../../../shared/agentSchemas';
+import { generateUploadMetadata } from '../../../shared/uploadMetadata';
+import { evaluateShortsQa } from '../../../shared/shortsQa';
+import { mapPipelineToWorkflowV2 } from '../../../shared/workflowV2';
 import { KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
 import { generateTts } from '../../api/client';
 import { label } from '../../config/labels';
@@ -136,6 +143,7 @@ import { ActiveChannelSummary } from '../components/ActiveChannelSummary';
 import { Banner } from '../components/Banner';
 import { Card } from '../components/Card';
 import { StatusBadge } from '../components/StatusBadge';
+import { WorkflowV2Status } from '../components/WorkflowV2Status';
 
 const TRACK_ORDER: readonly EdlTrack[] = EDL_TRACKS;
 
@@ -1258,6 +1266,92 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     () => (activeEdl ? extractSubtitleCuesFromEdl(activeEdl) : []),
     [activeEdl]
   );
+
+  const linkedHistoryEntry = useMemo(() => {
+    if (!activeEdl) return state.history.find((h) => h.id === selectedHistoryId);
+    return (
+      state.history.find((h) => `edl_${h.id}` === activeEdl.projectId) ??
+      state.history.find((h) => h.id === selectedHistoryId)
+    );
+  }, [activeEdl, state.history, selectedHistoryId]);
+
+  const linkedScript = linkedHistoryEntry?.run.steps.scriptwriter.result?.output as
+    | ScriptwriterOutput
+    | undefined;
+  const linkedPackaging = linkedHistoryEntry?.run.steps.packaging.result?.output as
+    | PackagingOutput
+    | undefined;
+
+  const finalQaBlock = useMemo(
+    () => evaluateFinalQaBlocking({ qcReport, edl: activeEdl }),
+    [qcReport, activeEdl]
+  );
+
+  const shortsQaReport = useMemo(() => {
+    if (!activeEdl) return null;
+    return evaluateShortsQa({
+      durationSec: renderedVideo?.probe.durationSec ?? activeEdl.totalDurationSec,
+      aspectRatio: activeAspectRatio,
+      width: renderedVideo?.probe.videoStream.width,
+      height: renderedVideo?.probe.videoStream.height,
+      subtitleCues,
+      edl: activeEdl,
+      script: linkedScript,
+    });
+  }, [activeEdl, renderedVideo, activeAspectRatio, subtitleCues, linkedScript]);
+
+  const uploadMetadata = useMemo(() => {
+    if (!activeEdl) return null;
+    const activeTitle =
+      linkedPackaging?.titles?.[linkedHistoryEntry?.selection.titleIndex ?? 0] ??
+      activeEdl.title;
+    return generateUploadMetadata({
+      title: activeTitle,
+      platform: activeEdl.targetPlatform,
+      edl: activeEdl,
+      script: linkedScript,
+      packaging: linkedPackaging,
+    });
+  }, [activeEdl, linkedPackaging, linkedHistoryEntry, linkedScript]);
+
+  const workflowV2Steps = useMemo(
+    () =>
+      mapPipelineToWorkflowV2(
+        linkedHistoryEntry?.run ?? state.activeRun,
+        state.profile,
+        Boolean(activeEdl),
+        Boolean(renderedVideo),
+        qcReport?.verdict ?? null,
+        {
+          hasFinalTitle: Boolean(linkedHistoryEntry),
+          hasMetadata: Boolean(uploadMetadata),
+          shortsQaStatus: shortsQaReport?.status ?? null,
+          analyticsCount: state.analyticsEntries?.length ?? 0,
+        }
+      ),
+    [
+      linkedHistoryEntry,
+      state.activeRun,
+      state.profile,
+      activeEdl,
+      renderedVideo,
+      qcReport?.verdict,
+      uploadMetadata,
+      shortsQaReport?.status,
+      state.analyticsEntries,
+    ]
+  );
+
+  const [copiedMetadataMsg, setCopiedMetadataMsg] = useState<string | null>(null);
+  const handleCopyMetadataBlock = async (labelName: string, content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedMetadataMsg(`${labelName} disalin ke clipboard.`);
+      setTimeout(() => setCopiedMetadataMsg(null), 2000);
+    } catch {
+      // Abaikan jika clipboard API tidak tersedia di headless test
+    }
+  };
 
   const srtContent = useMemo(() => generateSrt(subtitleCues), [subtitleCues]);
   const assContent = useMemo(
@@ -3597,7 +3691,160 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                 </button>
               </div>
             </div>
+
+            {qcReport?.verdict === 'REJECT' && finalQaBlock.reasons.length > 0 && (
+              <div
+                role="alert"
+                className="mt-3 rounded-lg border border-rose-500/40 bg-rose-950/60 px-3.5 py-2.5 text-xs text-rose-100 space-y-1"
+              >
+                <p className="font-semibold flex items-center gap-1.5">
+                  <ShieldAlert className="h-4 w-4 text-rose-300 shrink-0" aria-hidden="true" />
+                  <span>Gerbang QA Final Memblokir Publikasi &amp; Export MP4</span>
+                </p>
+                <ul className="list-disc pl-5 text-[11px] text-rose-200">
+                  {finalQaBlock.reasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </Card>
+
+          {/* 8. Metadata Upload (Langkah 12 — Teks Salin-Tempel Manual) */}
+          {uploadMetadata && (
+            <Card
+              title="8. Metadata Upload YouTube Studio (Langkah 12 — Salin Manual)"
+              description="Teks judul, deskripsi, tag, dan chapter otomatis dari timestamp kalimat TTS. Upload ke YouTube/TikTok dilakukan manual (tanpa API otomatis)."
+              headerAction={
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopyMetadataBlock('Semua Metadata Upload', uploadMetadata.copyPasteBlock)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap"
+                >
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Salin Semua Teks</span>
+                </button>
+              }
+            >
+              <div className="space-y-3 text-xs">
+                {copiedMetadataMsg && (
+                  <p className="text-emerald-300 font-medium">{copiedMetadataMsg}</p>
+                )}
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                        <FileText className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                        <span>Judul &amp; Tag</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyMetadataBlock('Tag', uploadMetadata.tagsText)}
+                        className="text-[11px] text-sky-300 hover:underline"
+                      >
+                        Salin Tag
+                      </button>
+                    </div>
+                    <p className="text-slate-100 font-medium">{uploadMetadata.title}</p>
+                    <p className="text-[11px] text-slate-400">
+                      Tag: {uploadMetadata.tagsText || '(Kosong)'}
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      Sumber Chapter:{' '}
+                      {uploadMetadata.usedTtsSentenceTimestamps
+                        ? 'Timestamp kalimat TTS (Tahap 2)'
+                        : 'Fallback waktu section/klip EDL'}
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">Chapters ({uploadMetadata.chapters.length})</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyMetadataBlock('Chapters', uploadMetadata.chaptersText)
+                        }
+                        className="text-[11px] text-sky-300 hover:underline"
+                      >
+                        Salin Chapters
+                      </button>
+                    </div>
+                    <pre className="max-h-28 overflow-auto font-mono text-[11px] text-slate-300 whitespace-pre-wrap">
+                      {uploadMetadata.chaptersText || '(Belum ada chapter)'}
+                    </pre>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-200">Deskripsi Lengkap Siap Tempel</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyMetadataBlock('Deskripsi', uploadMetadata.description)
+                      }
+                      className="text-[11px] text-sky-300 hover:underline"
+                    >
+                      Salin Deskripsi
+                    </button>
+                  </div>
+                  <pre className="max-h-36 overflow-auto font-mono text-[11px] text-slate-200 whitespace-pre-wrap">
+                    {uploadMetadata.description}
+                  </pre>
+                </div>
+              </div>
+            </Card>
+          )}
+
+          {/* 9. Shorts QA Stub (Langkah 13) */}
+          {shortsQaReport && (
+            <Card
+              title="9. Shorts QA Stub (Langkah 13)"
+              description="Pemeriksaan cepat kesiapan format Shorts: durasi <= 60 detik, rasio vertikal 9:16, hook di 30 detik pertama, dan subtitle terbaca."
+              headerAction={
+                <span
+                  className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase ${
+                    shortsQaReport.status === 'pass'
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                      : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                  }`}
+                >
+                  {shortsQaReport.status}
+                </span>
+              }
+            >
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+                {shortsQaReport.items.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`rounded-lg border p-3 space-y-1 ${
+                      item.status === 'pass'
+                        ? 'border-emerald-500/30 bg-emerald-950/20'
+                        : 'border-rose-500/40 bg-rose-950/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-100">{item.label}</span>
+                      <span
+                        className={`font-mono text-[10px] font-bold uppercase ${
+                          item.status === 'pass' ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        {item.status}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300">{item.detail}</p>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+
+          {/* Ringkasan Status Workflow v2 */}
+          <WorkflowV2Status steps={workflowV2Steps} />
         </>
       ) : (
         <Card

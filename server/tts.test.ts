@@ -152,50 +152,27 @@ test('callOpenRouterTts fallback ke /chat/completions audio modality saat /audio
   });
 });
 
-test('POST /api/tts/generate dilindungi AccessGate, memvalidasi provider/model, dan mengembalikan audio dari OpenRouter (mock)', async () => {
+test('POST /api/tts/generate terbuka langsung tanpa AccessGate, memvalidasi provider/model, dan mengembalikan audio dari OpenRouter (mock)', async () => {
   resetAuthStateForTests();
   const prevFetch = globalThis.fetch;
 
   await withEnv(
     {
       HOST: '127.0.0.1',
-      APP_ACCESS_CODE: 'kode-tts-rahasia',
       OPENROUTER_API_KEY: 'sk-or-test-key',
       STRICT_RATE_LIMIT_PER_MIN: '60',
       RATE_LIMIT_PER_MIN: '120',
     },
     async () => {
       await withServer(async (baseUrl) => {
-        // 1. Tanpa session -> 401
-        const unauthRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            providerId: 'openrouter',
-            model: 'openai/gpt-4o-mini-tts',
-            text: 'Tes tanpa login',
-          }),
-        });
-        assert.equal(unauthRes.status, 401);
-
-        // Login untuk memperoleh Bearer token
-        const loginRes = await prevFetch(`${baseUrl}/api/access/verify`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: 'kode-tts-rahasia' }),
-        });
-        assert.equal(loginRes.status, 200);
-        const loginJson = (await loginRes.json()) as { token?: string };
-        assert.ok(loginJson.token);
-        const authHeaders = {
+        const jsonHeaders = {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${loginJson.token}`,
         };
 
-        // 2. Model kosong -> 400
+        // 1. Model kosong -> 400
         const emptyModelRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
           method: 'POST',
-          headers: authHeaders,
+          headers: jsonHeaders,
           body: JSON.stringify({
             providerId: 'openrouter',
             model: '',
@@ -204,10 +181,10 @@ test('POST /api/tts/generate dilindungi AccessGate, memvalidasi provider/model, 
         });
         assert.equal(emptyModelRes.status, 400);
 
-        // 3. Provider non-openrouter -> 400 capability_missing
+        // 2. Provider non-openrouter -> 400 capability_missing
         const wrongProviderRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
           method: 'POST',
-          headers: authHeaders,
+          headers: jsonHeaders,
           body: JSON.stringify({
             providerId: 'mock',
             model: 'openai/gpt-4o-mini-tts',
@@ -216,7 +193,7 @@ test('POST /api/tts/generate dilindungi AccessGate, memvalidasi provider/model, 
         });
         assert.equal(wrongProviderRes.status, 400);
 
-        // 4. Sukses dengan fetch OpenRouter di-mock
+        // 3. Sukses dengan fetch OpenRouter di-mock
         const sampleMp3 = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x11, 0x22]);
         globalThis.fetch = async (input, init) => {
           const url = String(input);
@@ -232,7 +209,7 @@ test('POST /api/tts/generate dilindungi AccessGate, memvalidasi provider/model, 
         try {
           const okRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
             method: 'POST',
-            headers: authHeaders,
+            headers: jsonHeaders,
             body: JSON.stringify({
               providerId: 'openrouter',
               model: 'openai/gpt-4o-mini-tts',

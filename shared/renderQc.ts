@@ -10,7 +10,7 @@ import {
   type EdlProject,
   type RenderTargetSpec,
 } from './edl';
-import { IssueSeveritySchema } from './schemas';
+import { IssueSeveritySchema, type PipelineRun } from './schemas';
 import { extractSubtitleCuesFromEdl, type SubtitleCue } from './subtitles';
 import { QA_FINAL_CHECKLIST } from './qaFinalChecklist';
 import {
@@ -788,4 +788,94 @@ export function applyQcAutoFixToEdl(
     totalDurationSec: computeEdlTotalDuration(nextClips),
     updatedAt: new Date().toISOString(),
   });
+}
+
+export interface FinalQaBlockingResult {
+  blocked: boolean;
+  verdict: QcVerdict;
+  reasons: string[];
+}
+
+/**
+ * Mengevaluasi apakah gerbang QA final memblokir workflow/pipeline (bukan sekadar peringatan).
+ * Memblokir bila qcReport berstatus REJECT atau ada item QA_FINAL_CHECKLIST wajib yang belum terpenuhi.
+ */
+export function evaluateFinalQaBlocking(params: {
+  qcReport?: QcReport | null;
+  edl?: EdlProject | null;
+}): FinalQaBlockingResult {
+  const reasons: string[] = [];
+
+  if (params.qcReport) {
+    if (params.qcReport.verdict === 'REJECT') {
+      const highFindings = params.qcReport.findings.filter((f) => f.severity === 'high');
+      if (highFindings.length > 0) {
+        for (const f of highFindings) {
+          reasons.push(f.title);
+        }
+      } else {
+        reasons.push(params.qcReport.summary);
+      }
+    }
+  }
+
+  if (params.edl) {
+    const musicClips = params.edl.clips.filter((c) => c.track === 'music');
+    for (const musicClip of musicClips) {
+      const assetSource = (musicClip.assetSource ?? '').toLowerCase();
+      const hasValidLicenseProof =
+        assetSource.includes('youtube audio library') ||
+        assetSource.includes('attribution not required') ||
+        assetSource.includes('cc-by') ||
+        assetSource.includes('id:') ||
+        assetSource.includes('license:') ||
+        assetSource.includes('downloaded:');
+      if (!hasValidLicenseProof && !reasons.some((r) => r.includes('Lisensi Musik'))) {
+        reasons.push('Lisensi Musik YouTube Audio Library belum tercatat pada klip musik.');
+      }
+    }
+    if (!params.edl.aiLabelConfirmed && !reasons.some((r) => r.includes('Label AI'))) {
+      reasons.push('Konfirmasi Label AI / Konten Sintetis belum dicentang.');
+    }
+    if (!params.edl.contentPolicyConfirmed && !reasons.some((r) => r.includes('Kebijakan Konten'))) {
+      reasons.push('Konfirmasi Kepatuhan Kebijakan Konten AI YouTube belum dicentang.');
+    }
+  }
+
+  const blocked = reasons.length > 0 || params.qcReport?.verdict === 'REJECT';
+  const verdict: QcVerdict = blocked
+    ? 'REJECT'
+    : params.qcReport?.verdict ?? 'PASS';
+
+  return {
+    blocked,
+    verdict,
+    reasons: Array.from(new Set(reasons)),
+  };
+}
+
+/**
+ * Mengubah status PipelineRun menjadi 'blocked' dan menghentikan progres ketika QA Final menolak.
+ */
+export function applyFinalQaBlockToRun(
+  run: PipelineRun,
+  reasons: readonly string[]
+): PipelineRun {
+  const reasonText =
+    reasons.length > 0
+      ? `Gerbang QA Final memblokir paket: ${reasons.join('; ')}`
+      : 'Gerbang QA Final memblokir paket.';
+  return {
+    ...run,
+    pendingRevision: undefined,
+    status: 'blocked',
+    steps: {
+      ...run.steps,
+      compliance: {
+        ...run.steps.compliance,
+        status: 'failed',
+        error: reasonText.slice(0, 2000),
+      },
+    },
+  };
 }

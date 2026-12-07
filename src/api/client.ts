@@ -1,8 +1,5 @@
 import type { CatalogProviderId } from '../../shared/constants';
 import type {
-  AccessLogoutResponse,
-  AccessStatusResponse,
-  AccessVerifyResponse,
   AgentRunRequest,
   AgentRunResponse,
   AgentTestRequest,
@@ -38,34 +35,6 @@ export class ClientApiError extends Error {
   }
 }
 
-let sessionToken: string | null = null;
-const unauthorizedListeners = new Set<() => void>();
-
-export function setAccessToken(token: string | null): void {
-  sessionToken = token && token.trim() ? token.trim() : null;
-}
-
-export function getAccessToken(): string | null {
-  return sessionToken;
-}
-
-export function subscribeUnauthorized(listener: () => void): () => void {
-  unauthorizedListeners.add(listener);
-  return () => {
-    unauthorizedListeners.delete(listener);
-  };
-}
-
-function notifyUnauthorized(): void {
-  for (const listener of Array.from(unauthorizedListeners)) {
-    try {
-      listener();
-    } catch {
-      // Abaikan kegagalan listener individual agar semua listener tetap diberitahu
-    }
-  }
-}
-
 async function requestJson<T>(
   path: string,
   options: {
@@ -73,16 +42,12 @@ async function requestJson<T>(
     body?: unknown;
     signal?: AbortSignal;
     extraHeaders?: Record<string, string>;
-    skipAuthRedirect?: boolean;
   }
 ): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
     ...(options.extraHeaders ?? {}),
   };
-  if (sessionToken) {
-    headers['Authorization'] = `Bearer ${sessionToken}`;
-  }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
@@ -136,11 +101,6 @@ async function requestJson<T>(
       errPayload?.error?.message ??
       `Permintaan gagal dengan status HTTP ${response.status}.`;
 
-    if (response.status === 401 && !options.skipAuthRedirect) {
-      setAccessToken(null);
-      notifyUnauthorized();
-    }
-
     if (
       path !== '/api/providers/status' &&
       message.toLowerCase().includes('tidak termasuk dalam allowlist')
@@ -169,34 +129,6 @@ async function requestJson<T>(
   }
 
   return parsedBody as T;
-}
-
-export function getAccessStatus(): Promise<AccessStatusResponse> {
-  return requestJson<AccessStatusResponse>('/api/access/status', {
-    method: 'GET',
-    skipAuthRedirect: true,
-  });
-}
-
-export async function verifyAccessCode(code: string): Promise<AccessVerifyResponse> {
-  const res = await requestJson<AccessVerifyResponse>('/api/access/verify', {
-    method: 'POST',
-    body: { code },
-    skipAuthRedirect: true,
-  });
-  setAccessToken(res.token ?? null);
-  return res;
-}
-
-export async function logoutAccess(): Promise<AccessLogoutResponse> {
-  try {
-    return await requestJson<AccessLogoutResponse>('/api/access/logout', {
-      method: 'POST',
-      skipAuthRedirect: true,
-    });
-  } finally {
-    setAccessToken(null);
-  }
 }
 
 export async function getProviderStatus(): Promise<ProvidersStatusResponse> {

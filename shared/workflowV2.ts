@@ -19,18 +19,30 @@ export const WORKFLOW_V2_STEPS_DEFINITION: Omit<WorkflowStepV2, 'status' | 'deta
   { id: 'setup_channel', name: 'Pengaturan Channel', module: 'SetupChannel' },
   { id: 'niche_validation', name: 'Validasi Niche', module: 'NicheValidation' },
   { id: 'researcher', name: 'Riset Topik', module: 'Researcher' },
+  { id: 'title_thumbnail_draft', name: 'Draft Judul & Thumbnail', module: 'TitleThumbnailDraft' },
   { id: 'scriptwriter', name: 'Penulis Naskah', module: 'Scriptwriter' },
   { id: 'script_qa', name: 'Gerbang QA Naskah', module: 'ScriptQa' },
   { id: 'visual', name: 'Pengarah Visual', module: 'Visual' },
+  { id: 'title_thumbnail_final', name: 'Final Judul & Thumbnail', module: 'TitleThumbnailFinal' },
   { id: 'packaging', name: 'Pengemas Judul & Hook', module: 'Packaging' },
   { id: 'compliance', name: 'Gerbang QA Kepatuhan', module: 'Compliance' },
   { id: 'orchestrator', name: 'Orkestrator Paket', module: 'Orchestrator' },
   { id: 'rakit_video', name: 'Rakit Video & Timeline', module: 'RakitVideo' },
   { id: 'tts_generation', name: 'Pembuatan Narasi TTS', module: 'TtsGenerator' },
   { id: 'render_qc', name: 'Render & QA Final', module: 'RenderQc' },
+  { id: 'upload_metadata', name: 'Metadata Upload (Teks)', module: 'UploadMetadata' },
+  { id: 'shorts_qa', name: 'Shorts QA Stub', module: 'ShortsQa' },
   { id: 'export_center', name: 'Export Center & Paket Akhir', module: 'ExportCenter' },
   { id: 'publish_ready', name: 'Siap Publikasi', module: 'PublishReady' },
+  { id: 'analytics_loop', name: 'Loop Analitik JSON', module: 'AnalyticsLoop' },
 ];
+
+export interface WorkflowV2Stage3Options {
+  hasFinalTitle?: boolean;
+  hasMetadata?: boolean;
+  shortsQaStatus?: 'pass' | 'fail' | null;
+  analyticsCount?: number;
+}
 
 import type { PipelineRun, ChannelProfile } from './schemas';
 import { NICHE_VALIDATION_THRESHOLDS_CONFIG, isNicheValidationConfigured } from './nicheValidationConfig';
@@ -40,10 +52,12 @@ export function mapPipelineToWorkflowV2(
   profile?: ChannelProfile | null,
   hasEdl?: boolean,
   hasRenderedVideo?: boolean,
-  qcVerdict?: string | null
+  qcVerdict?: string | null,
+  stage3?: WorkflowV2Stage3Options
 ): WorkflowStepV2[] {
   const profileConfigured = Boolean(profile && profile.niche?.trim());
   const nicheConfigured = isNicheValidationConfigured(NICHE_VALIDATION_THRESHOLDS_CONFIG);
+  const qcBlocked = qcVerdict === 'REJECT';
 
   const getStepState = (stepId: string): WorkflowStepStatusV2 => {
     if (!run) return 'pending';
@@ -72,6 +86,17 @@ export function mapPipelineToWorkflowV2(
       case 'researcher':
         status = run?.input.includeResearch ? getStepState('researcher') : 'skipped';
         break;
+      case 'title_thumbnail_draft':
+        if (run?.input.draftTitleThumbnail) {
+          status = 'pass';
+          detail = run.input.draftTitleThumbnail.selectedTitle.slice(0, 60);
+        } else if (getStepState('scriptwriter') === 'pass') {
+          status = 'skipped';
+          detail = 'Langsung dari topik tanpa draft terpisah';
+        } else {
+          status = 'pending';
+        }
+        break;
       case 'scriptwriter':
         status = getStepState('scriptwriter');
         break;
@@ -85,6 +110,14 @@ export function mapPipelineToWorkflowV2(
         break;
       case 'visual':
         status = getStepState('visual');
+        break;
+      case 'title_thumbnail_final':
+        if (stage3?.hasFinalTitle || getStepState('packaging') === 'pass') {
+          status = 'pass';
+          detail = stage3?.hasFinalTitle ? 'Judul final disimpan ke riwayat' : 'Mengikuti paket packaging';
+        } else {
+          status = 'pending';
+        }
         break;
       case 'packaging':
         status = getStepState('packaging');
@@ -106,14 +139,64 @@ export function mapPipelineToWorkflowV2(
         status = hasEdl ? 'pass' : 'pending';
         break;
       case 'render_qc':
-        status = hasRenderedVideo ? (qcVerdict === 'REJECT' ? 'fail' : 'pass') : 'pending';
+        if (qcBlocked) {
+          status = 'fail';
+          detail = 'Diblokir QA Final (REJECT)';
+        } else if (hasRenderedVideo) {
+          status = 'pass';
+        } else {
+          status = 'pending';
+        }
+        break;
+      case 'upload_metadata':
+        if (qcBlocked) {
+          status = 'blocked';
+          detail = 'Tertahan QA Final REJECT';
+        } else if (stage3?.hasMetadata || getStepState('packaging') === 'pass') {
+          status = 'pass';
+          detail = 'Teks metadata siap salin manual';
+        } else {
+          status = 'pending';
+        }
+        break;
+      case 'shorts_qa':
+        if (qcBlocked) {
+          status = 'blocked';
+        } else if (stage3?.shortsQaStatus === 'pass') {
+          status = 'pass';
+        } else if (stage3?.shortsQaStatus === 'fail') {
+          status = 'fail';
+          detail = 'Gagal salah satu cek Shorts QA';
+        } else {
+          status = 'pending';
+        }
         break;
       case 'export_center':
-        status = hasRenderedVideo ? 'pass' : 'pending';
+        if (qcBlocked) {
+          status = 'blocked';
+          detail = 'Export MP4 diblokir QA Final';
+        } else {
+          status = hasRenderedVideo ? 'pass' : 'pending';
+        }
         break;
       case 'publish_ready':
-        status = hasRenderedVideo && qcVerdict === 'PASS' ? 'pass' : 'pending';
+        if (qcBlocked) {
+          status = 'blocked';
+        } else {
+          status = hasRenderedVideo && (qcVerdict === 'PASS' || qcVerdict === 'PASS WITH WARNINGS') ? 'pass' : 'pending';
+        }
         break;
+      case 'analytics_loop': {
+        const count = stage3?.analyticsCount ?? 0;
+        if (count > 0) {
+          status = 'pass';
+          detail = `${count} video dicatat (mode catat saja)`;
+        } else {
+          status = 'pending';
+          detail = 'Opsional — mode catat saja';
+        }
+        break;
+      }
     }
 
     if (run?.status === 'blocked' && (status === 'fail' || status === 'pending')) {
