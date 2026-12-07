@@ -263,6 +263,7 @@ export const EdlClipSchema = z
     sentenceTimestamps: z.array(SentenceTimestampSchema).optional(),
     sentenceTimestampEstimated: z.boolean().optional(),
     ttsMeasuredDurationSec: z.number().finite().min(0).optional(),
+    isMockTts: z.boolean().optional(),
     boundSentenceRange: SentenceRangeSchema.optional(),
   })
   .superRefine((clip, ctx) => {
@@ -367,6 +368,17 @@ export type EdlProject = z.infer<typeof EdlProjectSchema>;
 
 export function roundSec(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+export function hasMockTtsInEdl(edl: Pick<EdlProject, 'ttsModelRef' | 'clips'>): boolean {
+  if (edl.ttsModelRef?.providerId === 'mock') return true;
+  return edl.clips.some(
+    (c) =>
+      c.track === 'voice' &&
+      (c.isMockTts === true ||
+        (c.label ?? '').includes('[SIMULASI MOCK]') ||
+        (c.assetSource ?? '').includes('[SIMULASI MOCK]'))
+  );
 }
 
 export function computeEdlTotalDuration(clips: readonly EdlClip[]): number {

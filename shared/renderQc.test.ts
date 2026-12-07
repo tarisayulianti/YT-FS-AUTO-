@@ -5,12 +5,14 @@ import { SAMPLE_PROFILE_FOR_TEST } from './agentInputs';
 import { importHistoryToEdl, resolveTargetRenderDimensions, type EdlProject } from './edl';
 import {
   applyQcAutoFixToEdl,
+  evaluateFinalQaBlocking,
   parseFfmpegVolumeStats,
   parseFfprobeJson,
   runRenderedVideoQc,
   validateRenderedOutput,
   type RenderedVideoProbe,
 } from './renderQc';
+import { generateUploadMetadata } from './uploadMetadata';
 import type { HistoryEntry } from './schemas';
 
 function createSampleEdl(platform: 'youtube_shorts' | 'youtube_long' | 'tiktok' = 'youtube_shorts'): EdlProject {
@@ -395,3 +397,48 @@ test('RenderQc unconfirmed aiLabelConfirmed or contentPolicyConfirmed -> REJECT 
   assert.equal(report2.verdict, 'PASS');
 });
 
+test('RenderQc & UploadMetadata: audio TTS mock valid untuk pipeline (PASS WITH WARNINGS, tidak diblokir) tetapi wajib mencatat warning bukan suara asli', () => {
+  const edl = createSampleEdl('youtube_shorts');
+  const target = resolveTargetRenderDimensions('youtube_shorts', '9:16', '720p');
+
+  const mockTtsEdl: EdlProject = {
+    ...edl,
+    ttsModelRef: {
+      providerId: 'mock',
+      model: 'mock-sim-v1',
+      voice: 'alloy',
+    },
+    clips: edl.clips.map((c) =>
+      c.track === 'voice'
+        ? {
+            ...c,
+            sourceType: 'asset',
+            assetId: 'asset_mock_1',
+            label: `[SIMULASI MOCK] ${c.label ?? c.id}`,
+            assetSource: '[SIMULASI MOCK] Audio placeholder sunyi lokal — bukan suara narasi asli',
+            isMockTts: true,
+          }
+        : c
+    ),
+  };
+
+  const probe = makeHealthyProbe(target.width, target.height, mockTtsEdl.totalDurationSec);
+  const report = runRenderedVideoQc(probe, mockTtsEdl, target);
+  assert.equal(report.verdict, 'PASS WITH WARNINGS');
+  assert.ok(
+    report.findings.some(
+      (f) => f.category === 'audio' && f.title.toLowerCase().includes('audio narasi mock — bukan suara asli')
+    )
+  );
+
+  const blocking = evaluateFinalQaBlocking({ qcReport: report, edl: mockTtsEdl });
+  assert.equal(blocking.blocked, false);
+
+  const metadata = generateUploadMetadata({
+    title: mockTtsEdl.title,
+    platform: mockTtsEdl.targetPlatform,
+    edl: mockTtsEdl,
+  });
+  assert.equal(metadata.hasMockTtsAudio, true);
+  assert.ok(metadata.copyPasteBlock.includes('bukan suara narasi asli'));
+});

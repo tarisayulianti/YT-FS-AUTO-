@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { PackagingOutput, ScriptwriterOutput } from './agentSchemas';
 import { PLATFORMS } from './constants';
-import type { EdlProject } from './edl';
+import { hasMockTtsInEdl, type EdlProject } from './edl';
 import type { Platform } from './schemas';
 
 const PlatformSchema = z.enum(PLATFORMS);
@@ -25,6 +25,7 @@ export const UploadMetadataSchema = z.object({
   tagsText: z.string().max(1000),
   copyPasteBlock: z.string().trim().min(1).max(8000),
   usedTtsSentenceTimestamps: z.boolean(),
+  hasMockTtsAudio: z.boolean().optional(),
 });
 export type UploadMetadata = z.infer<typeof UploadMetadataSchema>;
 
@@ -157,7 +158,14 @@ export function generateUploadMetadata(
   const description = `${captionIntro}${ctaLine}${chaptersBlock}${hashtagBlock}`.trim();
   const tagsText = tags.join(', ');
 
+  const hasMockTtsAudio = params.edl ? hasMockTtsInEdl(params.edl) : false;
+
   const copyPasteBlock = [
+    ...(hasMockTtsAudio
+      ? [
+          'CATATAN AUDIO:\n[SIMULASI MOCK] Audio narasi menggunakan placeholder sunyi mock — bukan suara narasi asli.',
+        ]
+      : []),
     `JUDUL:\n${cleanTitle}`,
     `DESKRIPSI:\n${description}`,
     `TAG:\n${tagsText || '-'}`,
@@ -176,5 +184,6 @@ export function generateUploadMetadata(
     tagsText,
     copyPasteBlock,
     usedTtsSentenceTimestamps,
+    hasMockTtsAudio,
   });
 }

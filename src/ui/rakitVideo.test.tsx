@@ -1413,4 +1413,212 @@ test('Hapus Data (CLEAR_LOCAL_DATA) membersihkan state timeline EDL dan seluruh 
   clearTimelineState();
 });
 
+test('ModelSettings: Semua Mock mengatur provider TTS ke mock, bertahan saat reload, dan kembali ke OpenRouter memulihkan model lama', async () => {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevFetch = g.fetch;
+  g.fetch = async (url: string | URL | Request) => {
+    if (String(url).includes('/api/providers/status')) {
+      return new Response(
+        JSON.stringify({
+          providers: [
+            {
+              id: 'openrouter',
+              name: 'OpenRouter',
+              keyDetected: true,
+              available: true,
+              tested: false,
+              statusNote: 'Aktif',
+              capabilities: {
+                jsonSchema: true,
+                jsonObject: true,
+                search: true,
+                video: false,
+                image: true,
+              },
+            },
+          ],
+          dailyCallsUsed: 0,
+          dailyCallCap: 300,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ error: { message: '404' } }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
 
+  const harness = renderInDom(
+    React.createElement(StoreProvider, null, React.createElement(ModelSettings))
+  );
+
+  let savedJsonAfterMock = '';
+  try {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const doc = harness.dom.window.document;
+    const providerSelect = doc.getElementById('ms-tts-provider') as HTMLSelectElement;
+    const modelInput = doc.getElementById('ms-tts-model') as HTMLInputElement;
+    assert.ok(providerSelect && modelInput);
+    assert.ok(
+      Array.from(providerSelect.options).some((o) => o.value === 'mock'),
+      'Pilihan provider Mock (Simulasi) harus tersedia di Konfigurasi TTS'
+    );
+
+    // 1. User isi model OpenRouter
+    act(() => {
+      setFormControlValue(modelInput, 'openai/gpt-4o-mini-tts');
+    });
+    assert.equal(modelInput.value, 'openai/gpt-4o-mini-tts');
+
+    // 2. Klik preset "Semua Mock (Simulasi)" -> TTS provider menjadi 'mock', model lama tetap tersimpan
+    const allMockBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Semua Mock (Simulasi)')
+    )!;
+    assert.ok(allMockBtn);
+    await act(async () => {
+      allMockBtn.click();
+      await new Promise((r) => setTimeout(r, 580));
+    });
+
+    assert.equal(providerSelect.value, 'mock');
+    assert.equal(modelInput.value, 'openai/gpt-4o-mini-tts');
+    savedJsonAfterMock = harness.dom.window.localStorage.getItem(STORAGE_KEY) ?? '';
+    assert.ok(savedJsonAfterMock.includes('"providerId":"mock"'));
+    assert.ok(savedJsonAfterMock.includes('"model":"openai/gpt-4o-mini-tts"'));
+  } finally {
+    harness.cleanup();
+  }
+
+  // 3. Simulasi reload dari localStorage: tetap mock, lalu kembali ke openrouter -> model lama langsung pulih
+  const reloadHarness = renderInDom(
+    React.createElement(StoreProvider, null, React.createElement(ModelSettings)),
+    { [STORAGE_KEY]: savedJsonAfterMock }
+  );
+
+  try {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const doc2 = reloadHarness.dom.window.document;
+    const providerSelect2 = doc2.getElementById('ms-tts-provider') as HTMLSelectElement;
+    const modelInput2 = doc2.getElementById('ms-tts-model') as HTMLInputElement;
+    assert.equal(providerSelect2.value, 'mock');
+    assert.equal(modelInput2.value, 'openai/gpt-4o-mini-tts');
+
+    act(() => {
+      setFormControlValue(providerSelect2, 'openrouter');
+    });
+    assert.equal(providerSelect2.value, 'openrouter');
+    assert.equal(modelInput2.value, 'openai/gpt-4o-mini-tts');
+  } finally {
+    reloadHarness.cleanup();
+    g.fetch = prevFetch;
+  }
+});
+
+test('RakitVideo: provider TTS mock berhasil membuat semua audio WAV sunyi lokal TANPA memanggil network (fetch 0x), menyimpan ke IndexedDB, dan menandai [SIMULASI MOCK]', async () => {
+  clearTimelineState();
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevIndexedDb = g.indexedDB;
+  const prevFetch = g.fetch;
+  const prevCreateObjectUrl = URL.createObjectURL;
+  const prevRevokeObjectUrl = URL.revokeObjectURL;
+
+  const mockIdb = createMockIndexedDb();
+  g.indexedDB = mockIdb;
+  let objectUrlSeq = 0;
+  URL.createObjectURL = () => `blob:mock-tts-local-${++objectUrlSeq}`;
+  URL.revokeObjectURL = () => {};
+
+  let fetchCallCount = 0;
+  g.fetch = async (url: string | URL | Request) => {
+    fetchCallCount += 1;
+    throw new Error(`Fetch tidak boleh dipanggil untuk TTS mock, tetapi memanggil: ${String(url)}`);
+  };
+
+  const persistedMockTts = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs('mock'),
+    ttsConfig: {
+      providerId: 'mock',
+      model: '',
+      voice: 'alloy',
+      format: 'mp3',
+    },
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [createTahap3HistoryEntry()],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(RakitVideo)
+        )
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persistedMockTts) }
+  );
+
+  try {
+    const importBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Impor Paket ke EDL')
+    )!;
+    assert.ok(importBtn);
+    await act(async () => {
+      importBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    const generateAllBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Buat Semua TTS Narasi')
+    )!;
+    assert.ok(generateAllBtn);
+
+    await act(async () => {
+      generateAllBtn.click();
+      await new Promise((r) => setTimeout(r, 120));
+    });
+
+    assert.equal(fetchCallCount, 0, 'Jalur TTS mock dilarang memanggil jaringan/fetch');
+
+    const textContent = harness.rootEl.textContent ?? '';
+    assert.ok(textContent.includes('[SIMULASI MOCK]'));
+    assert.ok(textContent.includes('Berhasil membuat'));
+    assert.ok(textContent.includes('bukan suara narasi asli'));
+
+    const savedAssets = await listAssetsForProject('edl_run_t3_ui', mockIdb);
+    assert.ok(savedAssets.length >= 1, 'Aset audio WAV mock harus tersimpan di IndexedDB');
+    assert.ok(
+      savedAssets.every((a) => a.kind === 'audio' && a.name.startsWith('[SIMULASI MOCK]')),
+      'Semua aset TTS mock wajib bertanda [SIMULASI MOCK]'
+    );
+    assert.ok(
+      savedAssets.every((a) => a.sizeBytes > 44),
+      'File WAV placeholder sunyi harus berisi header RIFF + sample PCM valid'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+    if (prevIndexedDb === undefined) delete g.indexedDB;
+    else g.indexedDB = prevIndexedDb;
+    g.fetch = prevFetch;
+    URL.createObjectURL = prevCreateObjectUrl;
+    URL.revokeObjectURL = prevRevokeObjectUrl;
+  }
+});

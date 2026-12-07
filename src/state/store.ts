@@ -23,7 +23,7 @@ import {
 import { isPipelineLocked } from '../agents/pipeline';
 import { PROFILE_PRESETS } from '../config/presets';
 import { DEFAULT_KNOWLEDGE } from '../knowledge/blocks';
-import { DEFAULT_MODEL_CONFIGS, DEFAULT_TTS_CONFIG } from './defaults';
+import { DEFAULT_MODEL_CONFIGS, DEFAULT_TTS_CONFIG, MODEL_PRESETS } from './defaults';
 import {
   clearLocalData,
   load,
@@ -167,6 +167,7 @@ export type AppAction =
   | { type: 'DELETE_STYLE_PROFILE'; id: string }
   | { type: 'UPDATE_MODEL_CONFIG'; agentId: AgentModelConfig['agentId']; patch: Partial<AgentModelConfig> }
   | { type: 'SET_MODEL_CONFIGS'; configs: AgentModelConfig[] }
+  | { type: 'APPLY_ALL_MOCK_PRESET' }
   | { type: 'UPDATE_TTS_CONFIG'; patch: Partial<TtsConfig> }
   | { type: 'UPDATE_KNOWLEDGE_BLOCK'; id: string; patch: Partial<KnowledgeBlock> }
   | { type: 'SET_ACTIVE_RUN'; run: PipelineRun | null }
@@ -277,6 +278,17 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return {
         ...state,
         modelConfigs: action.configs,
+        changesSinceExport: state.changesSinceExport + 1,
+      };
+
+    case 'APPLY_ALL_MOCK_PRESET':
+      return {
+        ...state,
+        modelConfigs: MODEL_PRESETS.all_mock(),
+        ttsConfig: {
+          ...(state.ttsConfig ?? DEFAULT_TTS_CONFIG),
+          providerId: 'mock',
+        },
         changesSinceExport: state.changesSinceExport + 1,
       };
 
