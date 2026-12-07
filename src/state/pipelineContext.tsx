@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { HistoryEntry, PipelineRun, PipelineStepId, RunInput } from '../../shared/schemas';
+import { buildAnalyticsSummary } from '../../shared/analyticsLoop';
 import {
   isPipelineLocked,
   resumeRun,
@@ -45,6 +46,7 @@ export const PipelineProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         modelConfigs: snap.modelConfigs,
         knowledge: snap.knowledge,
         history: snap.history,
+        analyticsSummary: buildAnalyticsSummary(snap.analyticsEntries ?? []),
         signal,
         onRunUpdate: (run: PipelineRun) => {
           dispatch({ type: 'SET_ACTIVE_RUN', run });

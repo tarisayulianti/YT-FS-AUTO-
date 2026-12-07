@@ -9,6 +9,10 @@ import type {
 } from '../../shared/agentSchemas';
 import type { RecentVideo } from '../../shared/agentInputs';
 import {
+  formatAnalyticsSummaryForPrompt,
+  type AnalyticsLoopSummary,
+} from '../../shared/analyticsLoop';
+import {
   normalizeComplianceVerdict,
   type AgentId,
   type AgentModelConfig,
@@ -35,6 +39,7 @@ export interface PipelineContext {
   modelConfigs: AgentModelConfig[];
   knowledge: KnowledgeBlock[];
   history: HistoryEntry[];
+  analyticsSummary?: AnalyticsLoopSummary | string | null;
   signal?: AbortSignal;
   onRunUpdate: (run: PipelineRun) => void;
   onHistorySave: (entry: HistoryEntry) => void;
@@ -213,12 +218,18 @@ function buildStepInput(
   const complianceOutput = run.steps.compliance.result?.output as ComplianceOutput | undefined;
   const recentVideos = buildRecentVideos(ctx.history);
 
+  const formattedAnalyticsSummary =
+    typeof ctx.analyticsSummary === 'string'
+      ? ctx.analyticsSummary.trim() || undefined
+      : formatAnalyticsSummaryForPrompt(ctx.analyticsSummary);
+
   switch (stepId) {
     case 'researcher':
       return {
         targetPlatform: run.input.targetPlatform,
         topic: run.input.topic,
         profile: ctx.profile,
+        ...(formattedAnalyticsSummary ? { analyticsSummary: formattedAnalyticsSummary } : {}),
       };
 
     case 'scriptwriter':
@@ -227,6 +238,10 @@ function buildStepInput(
         targetPlatform: run.input.targetPlatform,
         researchResult,
         styleHints: summarizeStyleForScript(activeStyle),
+        ...(run.input.draftTitleThumbnail
+          ? { draftTitleThumbnail: run.input.draftTitleThumbnail }
+          : {}),
+        ...(formattedAnalyticsSummary ? { analyticsSummary: formattedAnalyticsSummary } : {}),
       };
 
     case 'visual':

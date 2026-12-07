@@ -1,11 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Calculator, Clapperboard, Loader2, Play, ShieldAlert, XCircle } from 'lucide-react';
+import { Calculator, CheckCircle2, Clapperboard, Image as ImageIcon, Loader2, Play, ShieldAlert, Sparkles, XCircle } from 'lucide-react';
 import { PIPELINE_STEP_IDS } from '../../../shared/constants';
+import type { PackagingOutput, VisualOutput } from '../../../shared/agentSchemas';
+import { buildAnalyticsSummary } from '../../../shared/analyticsLoop';
 import type {
   PipelineStepId,
   Platform,
   RunInput,
 } from '../../../shared/schemas';
+import {
+  generateDraftTitleThumbnailOptions,
+  prepareFinalTitleThumbnailReview,
+  toDraftTitleThumbnailBrief,
+  type DraftTitleThumbnail,
+  type ThumbnailConceptDraft,
+} from '../../../shared/titleThumbnail';
 import { estimateCalls } from '../../agents/dependencies';
 import { isPipelineLocked } from '../../agents/pipeline';
 import { label } from '../../config/labels';
@@ -66,6 +75,20 @@ export const VideoStudio: React.FC = () => {
 
   const [selectedStep, setSelectedStep] = useState<PipelineStepId>('scriptwriter');
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Tahap 3 (Langkah 4 & 10): Draft & Final Judul + Konsep Thumbnail
+  const [draftPackage, setDraftPackage] = useState<DraftTitleThumbnail | null>(null);
+  const [draftTitleText, setDraftTitleText] = useState('');
+  const [draftThumbText, setDraftThumbText] = useState('');
+  const [draftThumbVisual, setDraftThumbVisual] = useState('');
+  const [draftThumbColors, setDraftThumbColors] = useState('');
+
+  const [finalTitleInput, setFinalTitleInput] = useState('');
+  const [finalThumbText, setFinalThumbText] = useState('');
+  const [finalThumbVisual, setFinalThumbVisual] = useState('');
+  const [finalThumbColors, setFinalThumbColors] = useState('');
+  const [finalTitleSavedMsg, setFinalTitleSavedMsg] = useState<string | null>(null);
+
   const prevProfilePlatformRef = React.useRef<Platform>(
     state.profile.platform ?? 'youtube_shorts'
   );
@@ -141,6 +164,43 @@ export const VideoStudio: React.FC = () => {
     cancelPipeline();
   };
 
+  const analyticsSummary = useMemo(
+    () => buildAnalyticsSummary(state.analyticsEntries ?? []),
+    [state.analyticsEntries]
+  );
+
+  const handleGenerateDraftOptions = () => {
+    setFormError(null);
+    const seedTopic = topic.trim() || state.profile.niche;
+    if (!seedTopic) {
+      setFormError('Isi topik video terlebih dahulu untuk membuat draft judul & thumbnail.');
+      return;
+    }
+    const generated = generateDraftTitleThumbnailOptions({
+      topic: seedTopic,
+      platform: targetPlatform,
+      profile: state.profile,
+      analyticsSummary,
+    });
+    const first = generated.options[0];
+    setDraftPackage(generated);
+    setDraftTitleText(first.title);
+    setDraftThumbText(first.thumbnail.mainText);
+    setDraftThumbVisual(first.thumbnail.visualElements);
+    setDraftThumbColors(first.thumbnail.colors);
+  };
+
+  const handleSelectDraftOption = (idx: number) => {
+    if (!draftPackage) return;
+    const chosen = draftPackage.options[idx];
+    if (!chosen) return;
+    setDraftPackage({ ...draftPackage, selectedIndex: idx });
+    setDraftTitleText(chosen.title);
+    setDraftThumbText(chosen.thumbnail.mainText);
+    setDraftThumbVisual(chosen.thumbnail.visualElements);
+    setDraftThumbColors(chosen.thumbnail.colors);
+  };
+
   const handleStartPipeline = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -167,13 +227,30 @@ export const VideoStudio: React.FC = () => {
       return;
     }
 
+    const draftBrief = draftPackage
+      ? toDraftTitleThumbnailBrief({
+          ...draftPackage,
+          customTitle: draftTitleText.trim() || undefined,
+          customThumbnail:
+            draftThumbText.trim() && draftThumbVisual.trim() && draftThumbColors.trim()
+              ? {
+                  mainText: draftThumbText.trim(),
+                  visualElements: draftThumbVisual.trim(),
+                  colors: draftThumbColors.trim(),
+                }
+              : undefined,
+        })
+      : undefined;
+
     const input: RunInput = {
       topic: topic.trim(),
       targetPlatform,
       includeResearch,
       styleProfileId: effectiveStyleProfileId || undefined,
+      ...(draftBrief ? { draftTitleThumbnail: draftBrief } : {}),
     };
 
+    setFinalTitleSavedMsg(null);
     setSelectedStep(includeResearch ? 'researcher' : 'scriptwriter');
     await startPipeline(input);
   };
@@ -227,6 +304,47 @@ export const VideoStudio: React.FC = () => {
     : undefined;
 
   const latestVerdict = activeRun?.complianceRounds[activeRun.complianceRounds.length - 1];
+
+  const finalReviewData = useMemo(() => {
+    if (!activeRun) return null;
+    return prepareFinalTitleThumbnailReview({
+      draft: activeRun.input.draftTitleThumbnail ?? draftPackage,
+      visualOutput: activeRun.steps.visual.result?.output as VisualOutput | undefined,
+      packagingOutput: activeRun.steps.packaging.result?.output as PackagingOutput | undefined,
+      historyEntry: historyEntryForActive,
+    });
+  }, [activeRun, draftPackage, historyEntryForActive]);
+
+  useEffect(() => {
+    if (!finalReviewData) return;
+    setFinalTitleInput(finalReviewData.currentHistoryTitle || finalReviewData.draftTitle || '');
+    const thumb = finalReviewData.suggestedThumbnails[0] ?? finalReviewData.draftThumbnail;
+    if (thumb) {
+      setFinalThumbText(thumb.mainText);
+      setFinalThumbVisual(thumb.visualElements);
+      setFinalThumbColors(thumb.colors);
+    }
+  }, [activeRun?.id, finalReviewData?.currentHistoryTitle, finalReviewData?.draftTitle]);
+
+  const handleSaveFinalTitleToHistory = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!historyEntryForActive || !finalTitleInput.trim()) return;
+    const thumbnailConcept: ThumbnailConceptDraft | undefined =
+      finalThumbText.trim() && finalThumbVisual.trim() && finalThumbColors.trim()
+        ? {
+            mainText: finalThumbText.trim(),
+            visualElements: finalThumbVisual.trim(),
+            colors: finalThumbColors.trim(),
+          }
+        : undefined;
+    dispatch({
+      type: 'UPDATE_HISTORY_FINAL_TITLE',
+      id: historyEntryForActive.id,
+      title: finalTitleInput.trim(),
+      thumbnailConcept,
+    });
+    setFinalTitleSavedMsg(`Judul final "${finalTitleInput.trim()}" diperbarui pada riwayat.`);
+  };
 
   const availableTabs: TabItem[] = activeRun
     ? PIPELINE_STEP_IDS.filter((id) => Boolean(activeRun.steps[id].result)).map((id) => ({
@@ -313,6 +431,105 @@ export const VideoStudio: React.FC = () => {
                 <strong>Sertakan Periset di awal pipeline</strong> — aktifkan jika topik masih mentah dan perlu peta sudut pembahasan sebelum naskah ditulis.
               </span>
             </label>
+
+            {/* Langkah 4 Workflow v2: Draft Judul & Konsep Thumbnail (Sebelum Naskah) */}
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-slate-100 flex items-center gap-1.5">
+                    <ImageIcon className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                    <span>Langkah 4: Draft Judul &amp; Konsep Thumbnail (Sebelum Naskah)</span>
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    Hasilkan 4 opsi judul + konsep thumbnail sebelum naskah ditulis dan teruskan pilihan ke Penulis Naskah.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleGenerateDraftOptions}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                >
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Buat 4 Opsi Draft Judul &amp; Thumbnail</span>
+                </button>
+              </div>
+
+              {draftPackage && (
+                <div className="space-y-3 pt-1">
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {draftPackage.options.map((opt, idx) => {
+                      const selected = draftPackage.selectedIndex === idx;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleSelectDraftOption(idx)}
+                          className={`text-left rounded-lg border p-2.5 space-y-1 transition-colors ${
+                            selected
+                              ? 'border-sky-400 bg-sky-500/15 text-slate-100'
+                              : 'border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          <p className="font-semibold text-[11px]">
+                            Opsi #{idx + 1}: {opt.title}
+                          </p>
+                          <p className="text-[10px] text-amber-300 font-mono">
+                            Overlay: {opt.thumbnail.mainText}
+                          </p>
+                          <p className="text-[10px] text-slate-400">{opt.thumbnail.visualElements}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid gap-2.5 sm:grid-cols-2 rounded-lg border border-slate-800 bg-slate-900/50 p-2.5">
+                    <div className="sm:col-span-2 space-y-1">
+                      <label htmlFor="draft-selected-title" className="block text-[11px] font-medium text-slate-300">
+                        Judul Draft Terpilih (Diteruskan ke Langkah 5 Penulis Naskah)
+                      </label>
+                      <input
+                        id="draft-selected-title"
+                        type="text"
+                        value={draftTitleText}
+                        onChange={(e) => setDraftTitleText(e.target.value)}
+                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="draft-thumb-text" className="block text-[11px] text-slate-300">Teks Overlay Thumbnail</label>
+                      <input
+                        id="draft-thumb-text"
+                        type="text"
+                        value={draftThumbText}
+                        onChange={(e) => setDraftThumbText(e.target.value)}
+                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="draft-thumb-colors" className="block text-[11px] text-slate-300">Palet Warna Thumbnail</label>
+                      <input
+                        id="draft-thumb-colors"
+                        type="text"
+                        value={draftThumbColors}
+                        onChange={(e) => setDraftThumbColors(e.target.value)}
+                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 space-y-1">
+                      <label htmlFor="draft-thumb-visual" className="block text-[11px] text-slate-300">Komposisi Visual Thumbnail</label>
+                      <input
+                        id="draft-thumb-visual"
+                        type="text"
+                        value={draftThumbVisual}
+                        onChange={(e) => setDraftThumbVisual(e.target.value)}
+                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Estimasi Panggilan Model Sebelum Start (BP 8.5) */}
             <div className="rounded-xl border border-slate-800 bg-slate-950/80 px-4 py-3 text-xs space-y-1.5">
@@ -423,7 +640,12 @@ export const VideoStudio: React.FC = () => {
                 </div>
               )}
 
-              <WorkflowV2Status steps={mapPipelineToWorkflowV2(activeRun, state.profile)} />
+              <WorkflowV2Status
+                steps={mapPipelineToWorkflowV2(activeRun, state.profile, false, false, null, {
+                  hasFinalTitle: Boolean(finalTitleSavedMsg || historyEntryForActive),
+                  analyticsCount: state.analyticsEntries?.length ?? 0,
+                })}
+              />
 
               <StepList
                 run={activeRun}
@@ -434,6 +656,108 @@ export const VideoStudio: React.FC = () => {
                 selectedStep={selectedStep}
                 onSelectStep={setSelectedStep}
               />
+            </div>
+          </Card>
+        )}
+
+        {/* Langkah 10 Workflow v2: Finalisasi Judul & Thumbnail (Setelah Visual) */}
+        {activeRun && activeRun.steps.visual.status === 'done' && finalReviewData && (
+          <Card
+            title="Langkah 10: Finalisasi Judul & Thumbnail (Setelah Visual)"
+            description="Tinjau ulang draft judul & thumbnail terhadap shot list visual yang sudah terbentuk, lalu simpan judul final langsung ke entri riwayat yang ada."
+          >
+            <div className="space-y-4 text-xs">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1.5">
+                  <p className="font-semibold text-slate-200">Acuan Draft Awal</p>
+                  <p className="text-slate-100">{finalReviewData.draftTitle || '(Belum pakai draft)'}</p>
+                  {finalReviewData.draftThumbnail && (
+                    <p className="text-[11px] text-slate-400">
+                      Overlay: <strong className="text-amber-300">{finalReviewData.draftThumbnail.mainText}</strong> · {finalReviewData.draftThumbnail.colors}
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1.5">
+                  <p className="font-semibold text-slate-200">
+                    Shot List Visual Kunci ({finalReviewData.visualShotsSummary.length} shot)
+                  </p>
+                  <ul className="space-y-1 text-[11px] text-slate-300">
+                    {finalReviewData.visualShotsSummary.slice(0, 3).map((shot) => (
+                      <li key={shot.no} className="truncate">
+                        #{shot.no} ({shot.durationSec}s): {shot.visual}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveFinalTitleToHistory} className="space-y-3">
+                {finalReviewData.suggestedTitles.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {finalReviewData.suggestedTitles.map((t, i) => (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => setFinalTitleInput(t)}
+                        className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-400 hover:text-sky-200"
+                      >
+                        Pakai: {t.slice(0, 48)}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid gap-2.5 sm:grid-cols-3">
+                  <div className="sm:col-span-3 space-y-1">
+                    <label htmlFor="final-title-input" className="block font-medium text-slate-200">
+                      Judul Final (Memperbarui field judul pada Riwayat)
+                    </label>
+                    <input
+                      id="final-title-input"
+                      type="text"
+                      value={finalTitleInput}
+                      onChange={(e) => setFinalTitleInput(e.target.value)}
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="final-thumb-text" className="block text-[11px] text-slate-300">Teks Overlay Final</label>
+                    <input id="final-thumb-text" type="text" value={finalThumbText} onChange={(e) => setFinalThumbText(e.target.value)} className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100" />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="final-thumb-visual" className="block text-[11px] text-slate-300">Komposisi Visual Final</label>
+                    <input id="final-thumb-visual" type="text" value={finalThumbVisual} onChange={(e) => setFinalThumbVisual(e.target.value)} className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100" />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="final-thumb-colors" className="block text-[11px] text-slate-300">Warna Final</label>
+                    <input id="final-thumb-colors" type="text" value={finalThumbColors} onChange={(e) => setFinalThumbColors(e.target.value)} className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100" />
+                  </div>
+                </div>
+
+                {finalTitleSavedMsg && (
+                  <p className="inline-flex items-center gap-1.5 text-emerald-300">
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{finalTitleSavedMsg}</span>
+                  </p>
+                )}
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-400">
+                    {historyEntryForActive
+                      ? 'Menyimpan judul final ke entri riwayat yang ada (tanpa field duplikat).'
+                      : 'Tersedia setelah pipeline mencapai tahap selesai & tersimpan di riwayat.'}
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={!historyEntryForActive || !finalTitleInput.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-45"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Simpan Judul Final ke Riwayat</span>
+                  </button>
+                </div>
+              </form>
             </div>
           </Card>
         )}

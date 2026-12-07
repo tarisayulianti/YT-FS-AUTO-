@@ -1,10 +1,7 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { getAccessStatus, logoutAccess, subscribeUnauthorized } from './api/client';
+import React, { Suspense, lazy } from 'react';
 import { AgentTaskProvider } from './state/agentTaskContext';
-import { AuthProvider } from './state/authContext';
 import { PipelineProvider } from './state/pipelineContext';
 import { StoreProvider, useStore } from './state/store';
-import { AccessGate } from './ui/components/AccessGate';
 import { AppShell } from './ui/components/AppShell';
 
 const Analytics = lazy(() =>
@@ -73,81 +70,13 @@ const StudioRouter: React.FC = () => {
 };
 
 export default function App() {
-  const [authState, setAuthState] = useState<'checking' | 'locked' | 'authenticated'>('checking');
-  const [gateEnabled, setGateEnabled] = useState(false);
-  const [gateError, setGateError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-
-    const unsubscribe = subscribeUnauthorized(() => {
-      if (!active) return;
-      setGateEnabled(true);
-      setGateError('Sesi Anda telah berakhir atau tidak valid. Masukkan kode akses kembali.');
-      setAuthState('locked');
-    });
-
-    getAccessStatus()
-      .then((status) => {
-        if (!active) return;
-        setGateEnabled(status.gateEnabled);
-        setGateError(null);
-        setAuthState(status.authenticated ? 'authenticated' : 'locked');
-      })
-      .catch((err) => {
-        if (!active) return;
-        setGateEnabled(true);
-        setGateError(
-          err instanceof Error ? err.message : 'Gagal memeriksa status autentikasi server.'
-        );
-        setAuthState('locked');
-      });
-
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
-
-  const handleLogout = async () => {
-    await logoutAccess();
-    setGateError(null);
-    setAuthState('locked');
-  };
-
-  if (authState === 'checking') {
-    return (
-      <div
-        role="status"
-        className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center p-6 text-sm"
-      >
-        Memeriksa status akses...
-      </div>
-    );
-  }
-
-  if (authState === 'locked') {
-    return (
-      <AccessGate
-        initialError={gateError}
-        onAuthenticated={() => {
-          setGateEnabled(true);
-          setGateError(null);
-          setAuthState('authenticated');
-        }}
-      />
-    );
-  }
-
   return (
-    <AuthProvider value={{ gateEnabled, logout: handleLogout }}>
-      <StoreProvider>
-        <AgentTaskProvider>
-          <PipelineProvider>
-            <StudioRouter />
-          </PipelineProvider>
-        </AgentTaskProvider>
-      </StoreProvider>
-    </AuthProvider>
+    <StoreProvider>
+      <AgentTaskProvider>
+        <PipelineProvider>
+          <StudioRouter />
+        </PipelineProvider>
+      </AgentTaskProvider>
+    </StoreProvider>
   );
 }

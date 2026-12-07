@@ -37,25 +37,6 @@ export async function createApp(options: { distDir?: string } = {}) {
   app.disable('x-powered-by');
   app.set('trust proxy', env.trustProxy);
 
-  if (!isLoopbackHost(env.host) && !env.appAccessCode) {
-    throw new Error(
-      'Konfigurasi tidak aman: HOST non-loopback mewajibkan APP_ACCESS_CODE diset agar server tidak berjalan tanpa autentikasi.'
-    );
-  }
-
-  if (isLoopbackHost(env.host) && !env.appAccessCode) {
-    console.warn(
-      JSON.stringify({
-        timestamp: new Date().toISOString(),
-        level: 'warn',
-        scope: 'auth_gate_disabled',
-        host: env.host,
-        message:
-          'PERINGATAN KEAMANAN: APP_ACCESS_CODE belum diset. Server loopback berjalan tanpa gerbang autentikasi. Wajib set APP_ACCESS_CODE sebelum mengekspos ke jaringan.',
-      })
-    );
-  }
-
   if (!isLoopbackHost(env.host)) {
     console.warn(
       JSON.stringify({
@@ -64,7 +45,7 @@ export async function createApp(options: { distDir?: string } = {}) {
         scope: 'network_exposure',
         host: env.host,
         message:
-          'Server terekspos ke jaringan dengan gerbang APP_ACCESS_CODE aktif. Pastikan trafik publik melewati HTTPS/reverse proxy tepercaya.',
+          'Server terekspos ke jaringan. Pastikan trafik publik melewati HTTPS/reverse proxy atau gateway tepercaya.',
       })
     );
   }

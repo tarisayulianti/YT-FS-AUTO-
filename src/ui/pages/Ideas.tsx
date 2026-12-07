@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Lightbulb, Loader2, Sparkles, XCircle } from 'lucide-react';
 import type { Platform } from '../../../shared/schemas';
+import {
+  buildAnalyticsSummary,
+  formatAnalyticsSummaryForPrompt,
+} from '../../../shared/analyticsLoop';
 import { label } from '../../config/labels';
 import { PROFILE_OPTIONS } from '../../config/presets';
 import { useAgentTask } from '../../state/agentTaskContext';
@@ -37,6 +41,8 @@ export const Ideas: React.FC = () => {
   const researcherConfig =
     state.modelConfigs.find((c) => c.agentId === 'researcher') ??
     state.modelConfigs[0];
+  const analyticsSummary = buildAnalyticsSummary(state.analyticsEntries ?? []);
+  const formattedAnalyticsSummary = formatAnalyticsSummaryForPrompt(analyticsSummary);
 
   const handleRunResearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,6 +60,7 @@ export const Ideas: React.FC = () => {
         topic: topic.trim() || undefined,
         profile: state.profile,
         existingIdeas: existingIdeas.length > 0 ? existingIdeas : undefined,
+        ...(formattedAnalyticsSummary ? { analyticsSummary: formattedAnalyticsSummary } : {}),
       },
       profile: state.profile,
       knowledge: state.knowledge,
@@ -95,6 +102,12 @@ export const Ideas: React.FC = () => {
       >
         <div className="space-y-4">
           <ActiveChannelSummary currentPlatformOverride={targetPlatform} />
+          {analyticsSummary.totalVideos > 0 && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 px-4 py-2.5 text-xs text-emerald-100">
+              <strong>Umpan Loop Analitik Aktif ({analyticsSummary.totalVideos} video, mode: catat saja):</strong>{' '}
+              Rata-rata CTR {analyticsSummary.averages.ctrPercent}%, APV {analyticsSummary.averages.avgViewPercent}%. Ringkasan otomatis dikirim ke Riset Topik.
+            </div>
+          )}
           <form onSubmit={handleRunResearch} className="space-y-4">
           <div className="grid gap-4 md:grid-cols-2">
             <SelectField

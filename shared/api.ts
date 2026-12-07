@@ -212,25 +212,3 @@ export interface TtsGenerateResponse {
   audioBase64: string;
   latencyMs: number;
 }
-
-export const AccessVerifyRequestSchema = z.object({
-  code: z.string().min(1, 'Kode akses wajib diisi.').max(256, 'Kode akses terlalu panjang.'),
-});
-export type AccessVerifyRequest = z.infer<typeof AccessVerifyRequestSchema>;
-
-export interface AccessStatusResponse {
-  gateEnabled: boolean;
-  authenticated: boolean;
-}
-
-export interface AccessVerifyResponse {
-  ok: true;
-  gateEnabled: boolean;
-  token?: string;
-  expiresAt?: string;
-}
-
-export interface AccessLogoutResponse {
-  ok: true;
-}
-

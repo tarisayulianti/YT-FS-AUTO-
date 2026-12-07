@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  WORKFLOW_V2_STEPS_DEFINITION,
   type WorkflowStepV2,
   type WorkflowStepStatusV2,
 } from '../../../shared/workflowV2';
@@ -69,7 +68,7 @@ export const WorkflowV2Status: React.FC<WorkflowV2StatusProps> = ({ steps }) => 
     <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 space-y-3">
       <div className="flex items-center justify-between">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-          Orkestrasi Workflow v2 (14 Langkah)
+          Orkestrasi Workflow v2 ({steps.length} Langkah)
         </h3>
         <span className="text-[11px] font-mono text-slate-400">
           {steps.filter((s) => s.status === 'pass').length} / {steps.length} Selesai

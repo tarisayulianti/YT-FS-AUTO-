@@ -20,6 +20,7 @@ import {
   scriptwriterOut,
   visualOut,
 } from './agentSchemas';
+import { DraftTitleThumbnailBriefSchema } from './titleThumbnail';
 
 export const RecentVideoSchema = z.object({
   title: z.string().min(1),
@@ -71,6 +72,7 @@ export const researcherIn = z.object({
   topic: z.string().max(MAX_PASTE_CHARS).optional(),
   profile: ChannelProfileSchema,
   existingIdeas: z.array(z.string().max(300)).max(50).optional(),
+  analyticsSummary: z.string().max(3000).optional(),
 });
 export type ResearcherInput = z.infer<typeof researcherIn>;
 
@@ -86,6 +88,8 @@ export const scriptwriterIn = z.object({
       hookVisual: z.string().max(2000).optional(),
     })
     .optional(),
+  draftTitleThumbnail: DraftTitleThumbnailBriefSchema.optional(),
+  analyticsSummary: z.string().max(3000).optional(),
   revisionFeedback: RevisionFeedbackSchema.optional(),
 });
 export type ScriptwriterInput = z.infer<typeof scriptwriterIn>;

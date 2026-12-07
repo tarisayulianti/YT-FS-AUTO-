@@ -17,6 +17,8 @@ import {
   SEARCH_MODES,
   TIMEOUT_LIMIT_MS,
 } from './constants';
+import { DraftTitleThumbnailBriefSchema } from './titleThumbnail';
+import { VideoAnalyticsEntrySchema } from './analyticsLoop';
 
 export const PlatformSchema = z.enum(PLATFORMS);
 export type Platform = z.infer<typeof PlatformSchema>;
@@ -98,6 +100,7 @@ export const RunInputSchema = z.object({
   targetPlatform: PlatformSchema,
   includeResearch: z.boolean(),
   styleProfileId: z.string().max(200).optional(),
+  draftTitleThumbnail: DraftTitleThumbnailBriefSchema.optional(),
 });
 export type RunInput = z.infer<typeof RunInputSchema>;
 
@@ -405,6 +408,7 @@ export const ExportFileSchema = z.object({
   ttsConfig: TtsConfigSchema.optional(),
   knowledge: z.array(KnowledgeBlockSchema).max(32),
   history: z.array(HistoryEntrySchema).max(HISTORY_MAX),
+  analyticsEntries: z.array(VideoAnalyticsEntrySchema).max(50).optional(),
   lastIdeas: AgentResultSchema.optional(),
   lastAudit: AgentResultSchema.optional(),
   lastAnalysis: AgentResultSchema.optional(),
