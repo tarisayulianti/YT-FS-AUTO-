@@ -176,14 +176,20 @@ export const VideoStudio: React.FC = () => {
       setFormError('Isi topik video terlebih dahulu untuk membuat draft judul & thumbnail.');
       return;
     }
+    const isMock = state.modelConfigs.some((c) => c.providerId === 'mock');
     const generated = generateDraftTitleThumbnailOptions({
       topic: seedTopic,
       platform: targetPlatform,
       profile: state.profile,
       analyticsSummary,
     });
-    const first = generated.options[0];
-    setDraftPackage(generated);
+    const modifiedOptions = generated.options.map((opt) => ({
+      ...opt,
+      title: isMock && !opt.title.startsWith('[SIMULASI MOCK]') ? `[SIMULASI MOCK] ${opt.title}` : opt.title,
+    }));
+    const modifiedPackage = { ...generated, options: modifiedOptions };
+    const first = modifiedPackage.options[0];
+    setDraftPackage(modifiedPackage);
     setDraftTitleText(first.title);
     setDraftThumbText(first.thumbnail.mainText);
     setDraftThumbVisual(first.thumbnail.visualElements);

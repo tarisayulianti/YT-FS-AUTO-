@@ -22,6 +22,23 @@ import { AppShell } from './components/AppShell';
 import { ModelSettings } from './pages/ModelSettings';
 import { RakitVideo } from './pages/RakitVideo';
 
+async function waitForCondition(
+  checkFn: () => boolean,
+  timeoutMs = 5000,
+  intervalMs = 30,
+  message = 'Condition timeout'
+): Promise<void> {
+  const start = Date.now();
+  while (!checkFn()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`Timeout (${timeoutMs}ms): ${message}`);
+    }
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, intervalMs));
+    });
+  }
+}
+
 const GLOBAL_KEYS = [
   'window',
   'document',
@@ -720,7 +737,7 @@ test('RakitVideo Tahap 2: kontrol motion/warna/teks/audio, impor TTS OpenRouter 
 
     // Uji tampilan Estimasi Timestamp per Kalimat & sinkron visual terikat kalimat
     assert.ok((harness.rootEl.textContent ?? '').includes('Estimasi Timestamp per Kalimat'));
-    assert.ok((harness.rootEl.textContent ?? '').includes('bukan pengukuran API per kalimat'));
+    assert.ok((harness.rootEl.textContent ?? '').includes('proporsional karakter, bukan pengukuran TTS'));
     assert.ok((harness.rootEl.textContent ?? '').includes('Sinkron visual terikat kalimat #'));
 
     // Uji panel Katalog Musik YouTube Audio Library & tambah klip musik rotasi berlisensi
@@ -748,10 +765,15 @@ test('RakitVideo Tahap 2: kontrol motion/warna/teks/audio, impor TTS OpenRouter 
     const ttsBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Buat Suara TTS')
     )!;
-    await act(async () => {
+    act(() => {
       ttsBtn.click();
-      await new Promise((r) => setTimeout(r, 120));
     });
+    await waitForCondition(
+      () => (harness.rootEl.textContent ?? '').includes('Suara narasi TTS berhasil dibuat'),
+      5000,
+      30,
+      'Waiting for TTS success banner in Stage 2'
+    );
     assert.ok(
       (harness.rootEl.textContent ?? '').includes('Suara narasi TTS berhasil dibuat'),
       'Status sukses TTS harus tampil saat endpoint berhasil'
@@ -1707,7 +1729,12 @@ test('ModelSettings: memilih provider ElevenLabs mengisi default Voice ID & mode
 
   try {
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
+      await waitForCondition(
+        () => reloadHarness.dom.window.document.getElementById('ms-tts-provider') !== null,
+        3000,
+        20,
+        'Waiting for ModelSettings provider select after reload'
+      );
     });
     const doc2 = reloadHarness.dom.window.document;
     const providerSelect2 = doc2.getElementById('ms-tts-provider') as HTMLSelectElement;
@@ -1813,18 +1840,31 @@ test('RakitVideo: mengizinkan TTS elevenlabs (sukses ke IndexedDB), error jujur 
     const importBtn = Array.from(okHarness.rootEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Impor Paket ke EDL')
     )!;
-    await act(async () => {
+    act(() => {
       importBtn.click();
-      await new Promise((r) => setTimeout(r, 30));
     });
+    await waitForCondition(
+      () => okHarness.rootEl.querySelectorAll('button').length > 0,
+      3000,
+      20,
+      'Waiting for import to EDL'
+    );
 
     const generateAllBtn = Array.from(okHarness.rootEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Buat Semua TTS Narasi')
     )!;
-    await act(async () => {
+    act(() => {
       generateAllBtn.click();
-      await new Promise((r) => setTimeout(r, 80));
     });
+    await waitForCondition(
+      () => {
+        const txt = okHarness.rootEl.textContent ?? '';
+        return txt.includes('TTS ElevenLabs') && txt.includes('IndexedDB');
+      },
+      5000,
+      30,
+      'Waiting for ElevenLabs TTS generation success banner'
+    );
 
     const okText = okHarness.rootEl.textContent ?? '';
     assert.ok(okText.includes('TTS ElevenLabs') && okText.includes('IndexedDB'));
@@ -1835,10 +1875,15 @@ test('RakitVideo: mengizinkan TTS elevenlabs (sukses ke IndexedDB), error jujur 
 
     // 2. Error upstream ElevenLabs diteruskan ke banner (tidak pernah pura-pura sukses)
     ttsScenario = 'upstream_error';
-    await act(async () => {
+    act(() => {
       generateAllBtn.click();
-      await new Promise((r) => setTimeout(r, 60));
     });
+    await waitForCondition(
+      () => (okHarness.rootEl.textContent ?? '').includes('exceeds your character quota'),
+      5000,
+      30,
+      'Waiting for ElevenLabs upstream error banner'
+    );
     const errText = okHarness.rootEl.textContent ?? '';
     assert.ok(errText.includes('exceeds your character quota'));
   } finally {
