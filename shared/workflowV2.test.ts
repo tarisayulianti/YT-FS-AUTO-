@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   WORKFLOW_V2_STEPS_DEFINITION,
   mapPipelineToWorkflowV2,
+  deriveWorkflowAssetPresence,
   isWorkflowBlocked,
 } from './workflowV2';
 import type { ChannelProfile, PipelineRun } from './schemas';
@@ -101,4 +102,147 @@ test('Workflow v2 marks QC REJECT as fail and blocks upload_metadata, shorts_qa,
   assert.equal(byId.get('export_center')?.status, 'blocked');
   assert.equal(byId.get('publish_ready')?.status, 'blocked');
   assert.equal(isWorkflowBlocked(steps), true);
+});
+
+test('Rakit Video (#12) tidak pernah Pass dari EDL saja: butuh aset media nyata', () => {
+  const run = makeDoneRun('completed');
+
+  // EDL ada, kehadiran aset belum diperiksa -> Pending jujur, bukan Pass.
+  const unknown = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, {});
+  const unknownById = new Map(unknown.map((s) => [s.id, s]));
+  assert.equal(unknownById.get('rakit_video')?.status, 'pending');
+  assert.ok(unknownById.get('rakit_video')?.detail?.includes('belum terverifikasi'));
+
+  // EDL ada, 0 aset tersimpan -> Pending jujur.
+  const empty = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, {
+    hasMediaAssets: false,
+    hasTtsAssets: false,
+  });
+  const emptyById = new Map(empty.map((s) => [s.id, s]));
+  assert.equal(emptyById.get('rakit_video')?.status, 'pending');
+  assert.ok(emptyById.get('rakit_video')?.detail?.includes('0 aset'));
+
+  // EDL ada + aset media nyata -> Pass.
+  const withAssets = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, {
+    hasMediaAssets: true,
+    hasTtsAssets: false,
+  });
+  const withAssetsById = new Map(withAssets.map((s) => [s.id, s]));
+  assert.equal(withAssetsById.get('rakit_video')?.status, 'pass');
+
+  // Tanpa EDL -> Pending meskipun aset ada.
+  const noEdl = mapPipelineToWorkflowV2(run, baseProfile, false, false, null, {
+    hasMediaAssets: true,
+  });
+  const noEdlById = new Map(noEdl.map((s) => [s.id, s]));
+  assert.equal(noEdlById.get('rakit_video')?.status, 'pending');
+});
+
+test('TTS (#13) hanya Pass bila aset audio TTS benar-benar tersimpan', () => {
+  const run = makeDoneRun('completed');
+
+  const pending = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, {
+    hasMediaAssets: false,
+  });
+  const pendingById = new Map(pending.map((s) => [s.id, s]));
+  assert.equal(pendingById.get('tts_generation')?.status, 'pending');
+  assert.ok(pendingById.get('tts_generation')?.detail?.includes('belum dibuat'));
+
+  const passed = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, {
+    hasMediaAssets: true,
+    hasTtsAssets: true,
+  });
+  const passedById = new Map(passed.map((s) => [s.id, s]));
+  assert.equal(passedById.get('tts_generation')?.status, 'pass');
+
+  const failed = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, {
+    hasMediaAssets: true,
+    hasTtsAssets: false,
+    ttsFailed: true,
+  });
+  const failedById = new Map(failed.map((s) => [s.id, s]));
+  assert.equal(failedById.get('tts_generation')?.status, 'fail');
+});
+
+test('deriveWorkflowAssetPresence membaca kehadiran aset dari EDL + IndexedDB', () => {
+  const edl = {
+    clips: [
+      { track: 'voice', assetId: 'asset_tts_1' },
+      { track: 'voice', assetId: null },
+      { track: 'video', assetId: 'asset_vid_1' },
+    ],
+  };
+  const assets = [
+    { id: 'asset_tts_1', kind: 'audio' },
+    { id: 'asset_vid_1', kind: 'video' },
+  ];
+  assert.deepEqual(deriveWorkflowAssetPresence(edl, assets), {
+    hasTtsAssets: true,
+    hasMediaAssets: true,
+  });
+
+  // 0 aset -> keduanya false.
+  assert.deepEqual(deriveWorkflowAssetPresence(edl, []), {
+    hasTtsAssets: false,
+    hasMediaAssets: false,
+  });
+
+  // Aset audio ada tapi tidak tertaut ke klip voice -> TTS tetap false.
+  assert.deepEqual(
+    deriveWorkflowAssetPresence(edl, [{ id: 'asset_music_1', kind: 'audio' }]),
+    { hasTtsAssets: false, hasMediaAssets: true }
+  );
+
+  // Tanpa EDL -> TTS false, aset tetap terhitung.
+  assert.deepEqual(deriveWorkflowAssetPresence(null, assets), {
+    hasTtsAssets: false,
+    hasMediaAssets: true,
+  });
+});
+
+test('Dua halaman dengan state identik menghasilkan status langkah yang identik', () => {
+  const run = makeDoneRun('completed');
+  const stage3 = {
+    hasFinalTitle: true,
+    hasMetadata: true,
+    shortsQaStatus: 'fail' as const,
+    analyticsCount: 0,
+    hasTtsAssets: false,
+    hasMediaAssets: false,
+  };
+  // Simulasi input yang sama dari Studio Video dan Rakit Video.
+  const fromStudioVideo = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, stage3);
+  const fromRakitVideo = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, stage3);
+  const simplify = (steps: ReturnType<typeof mapPipelineToWorkflowV2>) =>
+    steps.map((s) => [s.id, s.status, s.detail ?? '']);
+  assert.deepEqual(simplify(fromStudioVideo), simplify(fromRakitVideo));
+
+  // Kasus live saat ini: EDL ada, 0 aset, metadata ada, Shorts QA gagal.
+  const liveById = new Map(fromStudioVideo.map((s) => [s.id, s]));
+  assert.equal(liveById.get('rakit_video')?.status, 'pending');
+  assert.equal(liveById.get('tts_generation')?.status, 'pending');
+  assert.equal(liveById.get('upload_metadata')?.status, 'pass');
+  assert.equal(liveById.get('shorts_qa')?.status, 'fail');
+});
+
+test('Render yang belum bisa dicek di halaman ini Pending dengan detail jujur', () => {
+  const run = makeDoneRun('completed');
+  const steps = mapPipelineToWorkflowV2(run, baseProfile, true, undefined, null, {
+    hasFinalTitle: true,
+    hasMetadata: true,
+    shortsQaStatus: 'pass',
+  });
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  assert.equal(byId.get('render_qc')?.status, 'pending');
+  assert.ok(byId.get('render_qc')?.detail?.includes('belum dicek di halaman ini'));
+  assert.equal(byId.get('export_center')?.status, 'pending');
+  assert.ok(byId.get('export_center')?.detail?.includes('belum dicek di halaman ini'));
+  assert.equal(byId.get('publish_ready')?.status, 'pending');
+  assert.ok(byId.get('publish_ready')?.detail?.includes('belum dicek di halaman ini'));
+
+  // Diketahui belum dirender (false) -> Pending tanpa klaim "belum dicek".
+  const known = mapPipelineToWorkflowV2(run, baseProfile, true, false, null, {});
+  const knownById = new Map(known.map((s) => [s.id, s]));
+  assert.equal(knownById.get('render_qc')?.status, 'pending');
+  assert.ok(!knownById.get('render_qc')?.detail?.includes('belum dicek di halaman ini'));
 });

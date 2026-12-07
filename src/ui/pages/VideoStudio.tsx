@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, CheckCircle2, Clapperboard, Image as ImageIcon, Loader2, Play, ShieldAlert, Sparkles, XCircle } from 'lucide-react';
 import { PIPELINE_STEP_IDS } from '../../../shared/constants';
-import type { PackagingOutput, VisualOutput } from '../../../shared/agentSchemas';
+import type { PackagingOutput, ScriptwriterOutput, VisualOutput } from '../../../shared/agentSchemas';
 import { buildAnalyticsSummary } from '../../../shared/analyticsLoop';
+import { defaultAspectRatioForPlatform, type EdlProject } from '../../../shared/edl';
+import { evaluateShortsQa } from '../../../shared/shortsQa';
+import { generateUploadMetadata } from '../../../shared/uploadMetadata';
 import type {
   PipelineStepId,
   Platform,
@@ -22,6 +25,8 @@ import { PROFILE_OPTIONS } from '../../config/presets';
 import { checkPipelineConfigsAgainstServerPolicy } from '../../state/modelPolicyGuard';
 import { usePipeline } from '../../state/pipelineContext';
 import { useStore } from '../../state/store';
+import { listAssetsForProject, toAssetMeta, type MediaAssetMeta } from '../../state/assetManager';
+import { loadTimelineState } from '../../state/timelineEngine';
 import {
   ActiveChannelSummary,
   resolveVisualStyleSummaryLabel,
@@ -35,7 +40,7 @@ import { WorkflowV2Status } from '../components/WorkflowV2Status';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { Tooltip } from '../components/Tooltip';
 import { AgentOutput } from '../renderers/AgentOutput';
-import { mapPipelineToWorkflowV2 } from '../../../shared/workflowV2';
+import { mapPipelineToWorkflowV2, deriveWorkflowAssetPresence } from '../../../shared/workflowV2';
 
 export const VideoStudio: React.FC = () => {
   const { state, dispatch } = useStore();
@@ -310,6 +315,76 @@ export const VideoStudio: React.FC = () => {
     : undefined;
 
   const latestVerdict = activeRun?.complianceRounds[activeRun.complianceRounds.length - 1];
+
+  // Status Workflow v2 harus SAMA dengan halaman Rakit Video bila datanya sama.
+  // EDL + aset dibaca dari sumber persist yang sama (timeline state di
+  // localStorage + IndexedDB), Shorts QA + metadata diturunkan dari EDL/run
+  // yang sama. Render video & verdict QC hanya ada di memori Rakit Video,
+  // jadi halaman ini sengaja mengoper undefined (status Pending jujur
+  // "belum dicek di halaman ini", bukan diam-diam berbeda).
+  const [studioEdl] = useState<EdlProject | null>(() => {
+    const savedTimeline = loadTimelineState();
+    if (savedTimeline.activeProjectId && savedTimeline.projects[savedTimeline.activeProjectId]) {
+      return savedTimeline.projects[savedTimeline.activeProjectId];
+    }
+    return null;
+  });
+
+  const [studioAssets, setStudioAssets] = useState<MediaAssetMeta[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!studioEdl?.projectId || typeof indexedDB === 'undefined') {
+      setStudioAssets([]);
+      return;
+    }
+    void listAssetsForProject(studioEdl.projectId)
+      .then((records) => {
+        if (!cancelled) setStudioAssets(records.map(toAssetMeta));
+      })
+      .catch(() => {
+        if (!cancelled) setStudioAssets([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [studioEdl?.projectId]);
+
+  const studioScript = activeRun?.steps.scriptwriter.result?.output as
+    | ScriptwriterOutput
+    | undefined;
+  const studioPackaging = activeRun?.steps.packaging.result?.output as
+    | PackagingOutput
+    | undefined;
+
+  const studioShortsQa = useMemo(() => {
+    if (!studioEdl) return null;
+    return evaluateShortsQa({
+      durationSec: studioEdl.totalDurationSec,
+      aspectRatio: studioEdl.outputAspectRatio ?? defaultAspectRatioForPlatform(studioEdl.targetPlatform),
+      edl: studioEdl,
+      script: studioScript,
+    });
+  }, [studioEdl, studioScript]);
+
+  const studioMetadata = useMemo(() => {
+    if (!studioEdl) return null;
+    const activeTitle =
+      studioPackaging?.titles?.[historyEntryForActive?.selection.titleIndex ?? 0] ??
+      studioEdl.title;
+    return generateUploadMetadata({
+      title: activeTitle,
+      platform: studioEdl.targetPlatform,
+      edl: studioEdl,
+      script: studioScript,
+      packaging: studioPackaging,
+    });
+  }, [studioEdl, studioPackaging, historyEntryForActive, studioScript]);
+
+  const studioAssetPresence = useMemo(
+    () => deriveWorkflowAssetPresence(studioEdl, studioAssets),
+    [studioEdl, studioAssets]
+  );
 
   const finalReviewData = useMemo(() => {
     if (!activeRun) return null;
@@ -647,9 +722,13 @@ export const VideoStudio: React.FC = () => {
               )}
 
               <WorkflowV2Status
-                steps={mapPipelineToWorkflowV2(activeRun, state.profile, false, false, null, {
+                steps={mapPipelineToWorkflowV2(activeRun, state.profile, Boolean(studioEdl), undefined, null, {
                   hasFinalTitle: Boolean(finalTitleSavedMsg || historyEntryForActive),
+                  hasMetadata: Boolean(studioMetadata),
+                  shortsQaStatus: studioShortsQa?.status ?? null,
                   analyticsCount: state.analyticsEntries?.length ?? 0,
+                  hasTtsAssets: studioAssetPresence.hasTtsAssets,
+                  hasMediaAssets: studioAssetPresence.hasMediaAssets,
                 })}
               />
 

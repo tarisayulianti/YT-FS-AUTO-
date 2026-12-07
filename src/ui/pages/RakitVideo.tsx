@@ -96,7 +96,7 @@ import {
 import type { PackagingOutput, ScriptwriterOutput } from '../../../shared/agentSchemas';
 import { generateUploadMetadata } from '../../../shared/uploadMetadata';
 import { evaluateShortsQa } from '../../../shared/shortsQa';
-import { mapPipelineToWorkflowV2 } from '../../../shared/workflowV2';
+import { mapPipelineToWorkflowV2, deriveWorkflowAssetPresence } from '../../../shared/workflowV2';
 import { DEFAULT_ELEVENLABS_MODEL, KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
 import { generateTts } from '../../api/client';
 import { label } from '../../config/labels';
@@ -1413,6 +1413,11 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     });
   }, [activeEdl, linkedPackaging, linkedHistoryEntry, linkedScript]);
 
+  const workflowAssetPresence = useMemo(
+    () => deriveWorkflowAssetPresence(activeEdl, projectAssets),
+    [activeEdl, projectAssets]
+  );
+
   const workflowV2Steps = useMemo(
     () =>
       mapPipelineToWorkflowV2(
@@ -1426,6 +1431,8 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
           hasMetadata: Boolean(uploadMetadata),
           shortsQaStatus: shortsQaReport?.status ?? null,
           analyticsCount: state.analyticsEntries?.length ?? 0,
+          hasTtsAssets: workflowAssetPresence.hasTtsAssets,
+          hasMediaAssets: workflowAssetPresence.hasMediaAssets,
         }
       ),
     [
@@ -1438,6 +1445,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       uploadMetadata,
       shortsQaReport?.status,
       state.analyticsEntries,
+      workflowAssetPresence,
     ]
   );
 

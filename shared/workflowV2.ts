@@ -64,6 +64,33 @@ function checkScriptIndependentQa(script?: ScriptwriterOutput | null): boolean {
   return Boolean(hasHook && hasContent || (script.script.length > 0 && script.script[0].narration.trim().length > 0));
 }
 
+/**
+ * Turunan kehadiran aset dari sumber yang sama dengan daftar aset di UI
+ * (aset IndexedDB untuk project EDL ini).
+ * - hasTtsAssets: ada klip voice di EDL yang tertaut (assetId) ke aset audio
+ *   yang benar-benar tersimpan di IndexedDB.
+ * - hasMediaAssets: ada aset media apa pun yang tersimpan di IndexedDB
+ *   untuk project ini (sumber yang sama dengan hitungan "N aset tersimpan").
+ */
+export interface WorkflowAssetPresence {
+  hasTtsAssets: boolean;
+  hasMediaAssets: boolean;
+}
+
+export function deriveWorkflowAssetPresence(
+  edl: { clips?: readonly { track?: string; assetId?: string | null }[] } | null | undefined,
+  assets: readonly { id: string; kind?: string }[]
+): WorkflowAssetPresence {
+  const byId = new Map(assets.map((a) => [a.id, a]));
+  const voiceClips = edl?.clips?.filter((c) => c.track === 'voice') ?? [];
+  const hasTtsAssets = voiceClips.some((clip) => {
+    if (!clip.assetId) return false;
+    const asset = byId.get(clip.assetId);
+    return Boolean(asset && asset.kind === 'audio');
+  });
+  return { hasTtsAssets, hasMediaAssets: assets.length > 0 };
+}
+
 export function mapPipelineToWorkflowV2(
   run?: PipelineRun | null,
   profile?: ChannelProfile | null,
@@ -160,7 +187,21 @@ export function mapPipelineToWorkflowV2(
         status = getStepState('orchestrator');
         break;
       case 'rakit_video':
-        status = hasEdl && (stage3?.hasMediaAssets ?? true) ? 'pass' : 'pending';
+        if (!hasEdl) {
+          status = 'pending';
+          detail = 'EDL belum dibuat';
+        } else if (stage3?.hasMediaAssets === undefined) {
+          // Kehadiran aset tidak diketahui (halaman belum memeriksa IndexedDB):
+          // JANGAN pernah Pass dari EDL saja.
+          status = 'pending';
+          detail = 'Aset media belum terverifikasi';
+        } else if (stage3.hasMediaAssets) {
+          status = 'pass';
+          detail = 'Aset media terverifikasi di IndexedDB';
+        } else {
+          status = 'pending';
+          detail = 'Aset media belum tersedia (0 aset)';
+        }
         break;
       case 'tts_generation':
         if (stage3?.ttsFailed) {
@@ -180,8 +221,12 @@ export function mapPipelineToWorkflowV2(
           detail = 'Diblokir QA Final (REJECT)';
         } else if (hasRenderedVideo) {
           status = 'pass';
+        } else if (hasRenderedVideo === undefined) {
+          status = 'pending';
+          detail = 'Status render belum dicek di halaman ini';
         } else {
           status = 'pending';
+          detail = 'Video belum dirender';
         }
         break;
       case 'upload_metadata':
@@ -212,15 +257,25 @@ export function mapPipelineToWorkflowV2(
         if (qcBlocked) {
           status = 'blocked';
           detail = 'Export MP4 diblokir QA Final';
+        } else if (hasRenderedVideo) {
+          status = 'pass';
+        } else if (hasRenderedVideo === undefined) {
+          status = 'pending';
+          detail = 'Status render belum dicek di halaman ini';
         } else {
-          status = hasRenderedVideo ? 'pass' : 'pending';
+          status = 'pending';
         }
         break;
       case 'publish_ready':
         if (qcBlocked) {
           status = 'blocked';
+        } else if (hasRenderedVideo && (qcVerdict === 'PASS' || qcVerdict === 'PASS WITH WARNINGS')) {
+          status = 'pass';
         } else {
-          status = hasRenderedVideo && (qcVerdict === 'PASS' || qcVerdict === 'PASS WITH WARNINGS') ? 'pass' : 'pending';
+          status = 'pending';
+          if (hasRenderedVideo === undefined) {
+            detail = 'Status render belum dicek di halaman ini';
+          }
         }
         break;
       case 'analytics_loop': {

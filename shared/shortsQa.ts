@@ -47,7 +47,7 @@ export interface EvaluateShortsQaParams {
  * Memeriksa 4 kriteria dasar Shorts:
  * 1. Durasi total <= 60 detik
  * 2. Format vertikal 9:16
- * 3. Hook hadir di 30 detik pertama
+ * 3. Hook hadir di 5 detik pertama
  * 4. Subtitle terbaca tersedia
  */
 export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport {
@@ -76,12 +76,24 @@ export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport
   };
 
   // 2. Format vertikal 9:16
+  // Rasio "9:16" itu vertikal menurut definisi (9 < 16). Kalau angka
+  // lebar/tinggi ada, pakai angka itu (pengukuran mengalahkan label).
+  // Kalau angkanya tidak ada, tentukan dari string rasio — jangan pernah
+  // menyatakan rasio 9:16 sebagai "bukan vertikal" hanya karena angkanya hilang.
   const ratioClean = params.aspectRatio.trim();
+  const ratioParts = ratioClean.split(':').map((part) => Number(part.trim()));
+  const ratioVertical =
+    ratioParts.length === 2 &&
+    Number.isFinite(ratioParts[0]) &&
+    Number.isFinite(ratioParts[1]) &&
+    ratioParts[1] > 0
+      ? ratioParts[1] > ratioParts[0]
+      : null;
   const dimensionsVertical =
     params.width !== undefined && params.height !== undefined
       ? params.height > params.width
-      : false;
-  const verticalPass = ratioClean === '9:16' && dimensionsVertical;
+      : ratioVertical;
+  const verticalPass = ratioClean === '9:16' && dimensionsVertical === true;
   const verticalItem: ShortsQaItem = {
     id: 'aspect_vertical_9_16',
     label: 'Rasio Vertikal 9:16',
@@ -89,7 +101,9 @@ export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport
     detail: verticalPass
       ? params.width && params.height
         ? `Format vertikal 9:16 terverifikasi (${params.width}x${params.height}).`
-        : 'Format rasio aspek 9:16 vertikal.'
+        : 'Format rasio aspek 9:16 vertikal (dinilai dari rasio 9:16, dimensi angka tidak tersedia).'
+      : ratioClean === '9:16'
+      ? 'Rasio 9:16 tetapi dimensi angka menunjukkan bukan vertikal.'
       : `Rasio aspek "${ratioClean || 'tidak diketahui'}" bukan format vertikal 9:16.`,
   };
 
