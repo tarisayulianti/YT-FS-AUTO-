@@ -12,6 +12,7 @@ export const VideoAnalyticsEntrySchema = z.object({
   impressions: z.number().finite().min(0),
   ctrPercent: z.number().finite().min(0).max(100),
   avgViewPercent: z.number().finite().min(0).max(100),
+  retentionEarlyPercent: z.number().finite().min(0).max(100).optional(),
   retention30sPercent: z.number().finite().min(0).max(100).optional(),
   durationSec: z.number().finite().min(1).max(86400),
   notes: z.string().max(1000).optional(),
@@ -37,6 +38,7 @@ export const AnalyticsLoopSummarySchema = z.object({
   averages: z.object({
     ctrPercent: z.number().finite().min(0).max(100),
     avgViewPercent: z.number().finite().min(0).max(100),
+    retentionEarlyPercent: z.number().finite().min(0).max(100).nullable(),
     retention30sPercent: z.number().finite().min(0).max(100).nullable(),
     durationSec: z.number().finite().min(0),
   }),
@@ -72,6 +74,7 @@ export function buildAnalyticsSummary(
       averages: {
         ctrPercent: 0,
         avgViewPercent: 0,
+        retentionEarlyPercent: null,
         retention30sPercent: null,
         durationSec: 0,
       },
@@ -87,6 +90,8 @@ export function buildAnalyticsSummary(
   let sumCtr = 0;
   let sumApv = 0;
   let sumDuration = 0;
+  let retEarlySum = 0;
+  let retEarlyCount = 0;
   let ret30Sum = 0;
   let ret30Count = 0;
 
@@ -96,6 +101,10 @@ export function buildAnalyticsSummary(
     sumCtr += e.ctrPercent;
     sumApv += e.avgViewPercent;
     sumDuration += e.durationSec;
+    if (typeof e.retentionEarlyPercent === 'number') {
+      retEarlySum += e.retentionEarlyPercent;
+      retEarlyCount += 1;
+    }
     if (typeof e.retention30sPercent === 'number') {
       ret30Sum += e.retention30sPercent;
       ret30Count += 1;
@@ -112,11 +121,14 @@ export function buildAnalyticsSummary(
   const weakest = ranked[ranked.length - 1];
   const avgCtr = round2(sumCtr / totalVideos);
   const avgApv = round2(sumApv / totalVideos);
+  const avgRetEarly = retEarlyCount > 0 ? round2(retEarlySum / retEarlyCount) : null;
   const avgRet30 = ret30Count > 0 ? round2(ret30Sum / ret30Count) : null;
   const avgDur = round2(sumDuration / totalVideos);
 
   const observations: string[] = [
-    `Tercatat ${totalVideos} video (${totalViews.toLocaleString('en-US')} tayangan, rata-rata CTR ${avgCtr}%, APV ${avgApv}%).`,
+    `Tercatat ${totalVideos} video (${totalViews.toLocaleString('en-US')} tayangan, rata-rata CTR ${avgCtr}%, APV ${avgApv}%${
+      avgRetEarly !== null ? `, Retensi 3-5s ${avgRetEarly}%` : ''
+    }).`,
     `Performa tertinggi saat ini: "${top.title}" (CTR ${top.ctrPercent}%, APV ${top.avgViewPercent}%).`,
   ];
   if (totalVideos > 1 && weakest.id !== top.id) {
@@ -138,6 +150,7 @@ export function buildAnalyticsSummary(
     averages: {
       ctrPercent: avgCtr,
       avgViewPercent: avgApv,
+      retentionEarlyPercent: avgRetEarly,
       retention30sPercent: avgRet30,
       durationSec: avgDur,
     },
@@ -172,6 +185,9 @@ export function formatAnalyticsSummaryForPrompt(
   const parts = [
     `[Loop Analitik (${summary.totalVideos} video, mode=${summary.batchMode})]`,
     `Rata-rata CTR=${summary.averages.ctrPercent}%, APV=${summary.averages.avgViewPercent}%` +
+      (summary.averages.retentionEarlyPercent !== null
+        ? `, Retensi 3-5s=${summary.averages.retentionEarlyPercent}%`
+        : '') +
       (summary.averages.retention30sPercent !== null
         ? `, Retensi 30s=${summary.averages.retention30sPercent}%`
         : ''),
