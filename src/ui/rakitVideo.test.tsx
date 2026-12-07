@@ -1622,3 +1622,288 @@ test('RakitVideo: provider TTS mock berhasil membuat semua audio WAV sunyi lokal
     URL.revokeObjectURL = prevRevokeObjectUrl;
   }
 });
+
+test('ModelSettings: memilih provider ElevenLabs mengisi default Voice ID & model, berlabel "Voice ID ElevenLabs", bisa diubah user, dan bertahan saat reload', async () => {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevFetch = g.fetch;
+  g.fetch = async (url: string | URL | Request) => {
+    if (String(url).includes('/api/providers/status')) {
+      return new Response(
+        JSON.stringify({
+          providers: [],
+          dailyCallsUsed: 0,
+          dailyCallCap: 300,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ error: { message: '404' } }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const harness = renderInDom(
+    React.createElement(StoreProvider, null, React.createElement(ModelSettings))
+  );
+
+  let savedJsonAfterElevenLabs = '';
+  try {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const doc = harness.dom.window.document;
+    const providerSelect = doc.getElementById('ms-tts-provider') as HTMLSelectElement;
+    const modelInput = doc.getElementById('ms-tts-model') as HTMLInputElement;
+    const voiceInput = doc.getElementById('ms-tts-voice') as HTMLInputElement;
+    assert.ok(providerSelect && modelInput && voiceInput);
+    assert.ok(
+      Array.from(providerSelect.options).some((o) => o.value === 'elevenlabs'),
+      'Pilihan provider ElevenLabs harus tersedia di dropdown Provider TTS'
+    );
+
+    // Pastikan agent LLM TIDAK punya opsi elevenlabs
+    const agentSelects = Array.from(doc.querySelectorAll('select')).filter(
+      (sel) => sel.id !== 'ms-tts-provider' && sel.id !== 'ms-tts-format'
+    );
+    assert.equal(
+      agentSelects.some((sel) => Array.from(sel.options).some((o) => o.value === 'elevenlabs')),
+      false,
+      'Agent LLM dilarang memilih elevenlabs'
+    );
+
+    // Pilih provider elevenlabs -> default Voice ID & model terisi, label berubah
+    act(() => {
+      setFormControlValue(providerSelect, 'elevenlabs');
+    });
+    assert.equal(providerSelect.value, 'elevenlabs');
+    assert.equal(modelInput.value, 'eleven_multilingual_v2');
+    assert.equal(voiceInput.value, 'zvwdXkM826FoslKWg6qW');
+
+    const voiceLabel = doc.querySelector('label[for="ms-tts-voice"]');
+    assert.equal(voiceLabel?.textContent?.trim(), 'Voice ID ElevenLabs');
+
+    // User mengganti Voice ID & model -> tersimpan ke localStorage
+    await act(async () => {
+      setFormControlValue(voiceInput, 'customVoiceId98765432');
+      setFormControlValue(modelInput, 'eleven_turbo_v2_5');
+      await new Promise((r) => setTimeout(r, 580));
+    });
+
+    savedJsonAfterElevenLabs = harness.dom.window.localStorage.getItem(STORAGE_KEY) ?? '';
+    assert.ok(savedJsonAfterElevenLabs.includes('"providerId":"elevenlabs"'));
+    assert.ok(savedJsonAfterElevenLabs.includes('"voice":"customVoiceId98765432"'));
+    assert.ok(savedJsonAfterElevenLabs.includes('"model":"eleven_turbo_v2_5"'));
+  } finally {
+    harness.cleanup();
+  }
+
+  // Reload dari localStorage tetap ElevenLabs dengan label & nilai tersimpan
+  const reloadHarness = renderInDom(
+    React.createElement(StoreProvider, null, React.createElement(ModelSettings)),
+    { [STORAGE_KEY]: savedJsonAfterElevenLabs }
+  );
+
+  try {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const doc2 = reloadHarness.dom.window.document;
+    const providerSelect2 = doc2.getElementById('ms-tts-provider') as HTMLSelectElement;
+    const modelInput2 = doc2.getElementById('ms-tts-model') as HTMLInputElement;
+    const voiceInput2 = doc2.getElementById('ms-tts-voice') as HTMLInputElement;
+    assert.equal(providerSelect2.value, 'elevenlabs');
+    assert.equal(modelInput2.value, 'eleven_turbo_v2_5');
+    assert.equal(voiceInput2.value, 'customVoiceId98765432');
+    assert.equal(
+      doc2.querySelector('label[for="ms-tts-voice"]')?.textContent?.trim(),
+      'Voice ID ElevenLabs'
+    );
+  } finally {
+    reloadHarness.cleanup();
+    g.fetch = prevFetch;
+  }
+});
+
+test('RakitVideo: mengizinkan TTS elevenlabs (sukses ke IndexedDB), error jujur saat voice ID kosong, dan meneruskan error server/upstream ke banner', async () => {
+  clearTimelineState();
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevIndexedDb = g.indexedDB;
+  const prevFetch = g.fetch;
+  const prevCreateObjectUrl = URL.createObjectURL;
+  const prevRevokeObjectUrl = URL.revokeObjectURL;
+
+  const mockIdb = createMockIndexedDb();
+  g.indexedDB = mockIdb;
+  let objectUrlSeq = 0;
+  URL.createObjectURL = () => `blob:el-tts-${++objectUrlSeq}`;
+  URL.revokeObjectURL = () => {};
+
+  const sampleMp3Base64 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x01, 0x02]).toString('base64');
+  let ttsScenario: 'ok' | 'upstream_error' = 'ok';
+
+  g.fetch = async (url: string | URL | Request, init?: RequestInit) => {
+    if (String(url).includes('/api/tts/generate')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      assert.equal(body.providerId, 'elevenlabs');
+      if (ttsScenario === 'upstream_error') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 'provider_error',
+              message: 'ElevenLabs error (429): This request exceeds your character quota.',
+            },
+          }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          providerId: 'elevenlabs',
+          model: body.model,
+          voice: body.voice,
+          format: 'mp3',
+          mimeType: 'audio/mpeg',
+          audioBase64: sampleMp3Base64,
+          latencyMs: 32,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ error: { message: '404' } }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  // 1. Sukses ElevenLabs
+  const persistedElevenLabs = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    ttsConfig: {
+      providerId: 'elevenlabs',
+      model: 'eleven_multilingual_v2',
+      voice: 'zvwdXkM826FoslKWg6qW',
+      format: 'mp3',
+    },
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [createTahap3HistoryEntry()],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+
+  const okHarness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(RakitVideo))
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persistedElevenLabs) }
+  );
+
+  try {
+    const importBtn = Array.from(okHarness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Impor Paket ke EDL')
+    )!;
+    await act(async () => {
+      importBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const generateAllBtn = Array.from(okHarness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Buat Semua TTS Narasi')
+    )!;
+    await act(async () => {
+      generateAllBtn.click();
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    const okText = okHarness.rootEl.textContent ?? '';
+    assert.ok(okText.includes('TTS ElevenLabs') && okText.includes('IndexedDB'));
+
+    const savedAssets = await listAssetsForProject('edl_run_t3_ui', mockIdb);
+    assert.ok(savedAssets.length >= 1);
+    assert.ok(savedAssets.every((a) => a.kind === 'audio' && a.name.endsWith('.mp3')));
+
+    // 2. Error upstream ElevenLabs diteruskan ke banner (tidak pernah pura-pura sukses)
+    ttsScenario = 'upstream_error';
+    await act(async () => {
+      generateAllBtn.click();
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    const errText = okHarness.rootEl.textContent ?? '';
+    assert.ok(errText.includes('exceeds your character quota'));
+  } finally {
+    okHarness.cleanup();
+    clearTimelineState();
+  }
+
+  // 3. Voice ID kosong -> error jelas sebelum panggil server
+  const persistedEmptyVoice = {
+    ...persistedElevenLabs,
+    ttsConfig: {
+      providerId: 'elevenlabs',
+      model: 'eleven_multilingual_v2',
+      voice: '',
+      format: 'mp3',
+    },
+  };
+  let emptyVoiceFetchCalls = 0;
+  g.fetch = async () => {
+    emptyVoiceFetchCalls += 1;
+    return new Response('{}', { status: 500 });
+  };
+
+  const emptyVoiceHarness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(RakitVideo))
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persistedEmptyVoice) }
+  );
+
+  try {
+    const importBtn2 = Array.from(emptyVoiceHarness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Impor Paket ke EDL')
+    )!;
+    await act(async () => {
+      importBtn2.click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const generateAllBtn2 = Array.from(emptyVoiceHarness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Buat Semua TTS Narasi')
+    )!;
+    await act(async () => {
+      generateAllBtn2.click();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+
+    assert.equal(emptyVoiceFetchCalls, 0);
+    assert.ok(
+      (emptyVoiceHarness.rootEl.textContent ?? '').includes('Voice ID ElevenLabs belum diisi')
+    );
+  } finally {
+    emptyVoiceHarness.cleanup();
+    clearTimelineState();
+    if (prevIndexedDb === undefined) delete g.indexedDB;
+    else g.indexedDB = prevIndexedDb;
+    g.fetch = prevFetch;
+    URL.createObjectURL = prevCreateObjectUrl;
+    URL.revokeObjectURL = prevRevokeObjectUrl;
+  }
+});
+

@@ -11,7 +11,7 @@ import {
   type ProvidersStatusResponse,
   type TtsGenerateResponse,
 } from '../shared/api';
-import type { ProviderId } from '../shared/schemas';
+import type { ProviderId, TtsProviderId } from '../shared/schemas';
 import { SAMPLE_INPUTS, SAMPLE_PROFILE_FOR_TEST } from '../shared/agentInputs';
 import { schemaIdFor } from '../shared/agentRegistry';
 import { runAgent } from './agentRunner';
@@ -37,6 +37,7 @@ import {
   fetchOpenRouterModels,
   openrouterProvider,
 } from './providers/openrouter';
+import { callElevenLabsTts } from './providers/elevenlabs';
 import { getProvider, listStatus } from './providers/registry';
 import { ProviderCallError, sanitizeErrorMessage } from './providers/types';
 import { analyzeReference } from './styleAnalyzer';
@@ -390,7 +391,7 @@ export function registerRoutes(app: Express): void {
   api.post('/tts/generate', strictRateLimiter, async (req: Request, res: Response) => {
     const ac = bindRequestAbort(req, res);
     const start = Date.now();
-    let providerIdForLog: ProviderId = 'openrouter';
+    let providerIdForLog: TtsProviderId = 'openrouter';
     try {
       const parsed = TtsGenerateRequestSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -406,11 +407,49 @@ export function registerRoutes(app: Express): void {
       const { providerId, model, text, voice, instructions, format } = parsed.data;
       providerIdForLog = providerId;
 
+      if (providerId === 'elevenlabs') {
+        if (!getEnv().elevenlabsApiKey) {
+          throw new AppApiError(
+            'capability_missing',
+            400,
+            'ELEVENLABS_API_KEY belum terkonfigurasi di environment server.'
+          );
+        }
+
+        consumeModelCall();
+
+        const ttsResult = await callElevenLabsTts({
+          model,
+          text,
+          voice: voice ?? '',
+          signal: ac.signal,
+        });
+
+        logCall({
+          agentId: 'tts',
+          providerId: 'elevenlabs',
+          status: 'ok',
+          latencyMs: ttsResult.latencyMs,
+        });
+
+        const responseBody: TtsGenerateResponse = {
+          providerId: 'elevenlabs',
+          model: ttsResult.model,
+          voice: ttsResult.voice,
+          format: ttsResult.format,
+          mimeType: ttsResult.mimeType,
+          audioBase64: ttsResult.audioBase64,
+          latencyMs: ttsResult.latencyMs,
+        };
+        res.json(responseBody);
+        return;
+      }
+
       if (providerId !== 'openrouter') {
         throw new AppApiError(
           'capability_missing',
           400,
-          `Pembuatan suara narasi TTS hanya didukung melalui provider OpenRouter saat ini (diterima: "${providerId}"). Atur di Pengaturan Model.`
+          `Pembuatan suara narasi TTS di server mendukung OpenRouter atau ElevenLabs (diterima: "${providerId}"). Atur di Pengaturan Model.`
         );
       }
 
@@ -431,12 +470,13 @@ export function registerRoutes(app: Express): void {
         );
       }
 
+      const resolvedVoice = voice?.trim() || 'alloy';
       consumeModelCall();
 
       const ttsResult = await callOpenRouterTts({
         model,
         text,
-        voice,
+        voice: resolvedVoice,
         instructions,
         format,
         signal: ac.signal,
@@ -452,7 +492,7 @@ export function registerRoutes(app: Express): void {
       const responseBody: TtsGenerateResponse = {
         providerId: 'openrouter',
         model,
-        voice,
+        voice: resolvedVoice,
         format: ttsResult.format,
         mimeType: ttsResult.mimeType,
         audioBase64: ttsResult.audioBase64,

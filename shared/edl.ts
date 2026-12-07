@@ -15,6 +15,7 @@ import {
   KnowledgeGroupSchema,
   PlatformSchema,
   ProviderIdSchema,
+  TtsProviderIdSchema,
   type AgentModelConfig,
   type HistoryEntry,
   type KnowledgeBlock,
@@ -154,7 +155,7 @@ export const EdlProjectTrackAudioSchema = z.object({
 export type EdlProjectTrackAudio = z.infer<typeof EdlProjectTrackAudioSchema>;
 
 export const EdlTtsAttributionSchema = z.object({
-  providerId: ProviderIdSchema,
+  providerId: TtsProviderIdSchema,
   model: z.string().min(1).max(120).regex(MODEL_ID_REGEX),
   voice: z.string().min(1).max(64),
 });

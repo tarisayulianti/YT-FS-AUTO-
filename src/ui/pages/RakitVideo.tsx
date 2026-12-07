@@ -97,7 +97,7 @@ import type { PackagingOutput, ScriptwriterOutput } from '../../../shared/agentS
 import { generateUploadMetadata } from '../../../shared/uploadMetadata';
 import { evaluateShortsQa } from '../../../shared/shortsQa';
 import { mapPipelineToWorkflowV2 } from '../../../shared/workflowV2';
-import { KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
+import { DEFAULT_ELEVENLABS_MODEL, KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
 import { generateTts } from '../../api/client';
 import { label } from '../../config/labels';
 import {
@@ -616,9 +616,9 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     clip: EdlClip
   ): Promise<EdlProject> => {
     const providerId = activeTtsConfig.providerId;
-    if (providerId !== 'openrouter' && providerId !== 'mock') {
+    if (providerId !== 'openrouter' && providerId !== 'mock' && providerId !== 'elevenlabs') {
       throw new Error(
-        'Pembuatan suara narasi TTS hanya mendukung OpenRouter atau Mock (Simulasi). Ubah provider TTS di Pengaturan Model.'
+        'Pembuatan suara narasi TTS hanya mendukung OpenRouter, ElevenLabs, atau Mock (Simulasi). Ubah provider TTS di Pengaturan Model.'
       );
     }
 
@@ -687,21 +687,39 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       });
     }
 
-    const model = activeTtsConfig.model.trim();
-    if (!model) {
-      throw new Error(
-        'Model TTS OpenRouter belum diatur di Pengaturan Model. Pilih atau isi ID model TTS terlebih dahulu sebelum membuat suara narasi.'
-      );
-    }
+    let res;
+    if (providerId === 'elevenlabs') {
+      const voiceId = activeTtsConfig.voice.trim();
+      if (!voiceId) {
+        throw new Error(
+          'Voice ID ElevenLabs belum diisi di Pengaturan Model. Isi Voice ID terlebih dahulu sebelum membuat suara narasi.'
+        );
+      }
+      const modelId = activeTtsConfig.model.trim() || DEFAULT_ELEVENLABS_MODEL;
+      res = await generateTts({
+        providerId: 'elevenlabs',
+        model: modelId,
+        text,
+        voice: voiceId,
+        format: 'mp3',
+      });
+    } else {
+      const model = activeTtsConfig.model.trim();
+      if (!model) {
+        throw new Error(
+          'Model TTS OpenRouter belum diatur di Pengaturan Model. Pilih atau isi ID model TTS terlebih dahulu sebelum membuat suara narasi.'
+        );
+      }
 
-    const res = await generateTts({
-      providerId: 'openrouter',
-      model,
-      text,
-      voice: activeTtsConfig.voice.trim() || 'alloy',
-      instructions: clip.voiceDirection || baseEdl.voiceTrack.direction || undefined,
-      format: activeTtsConfig.format === 'wav' ? 'wav' : 'mp3',
-    });
+      res = await generateTts({
+        providerId: 'openrouter',
+        model,
+        text,
+        voice: activeTtsConfig.voice.trim() || 'alloy',
+        instructions: clip.voiceDirection || baseEdl.voiceTrack.direction || undefined,
+        format: activeTtsConfig.format === 'wav' ? 'wav' : 'mp3',
+      });
+    }
 
     if (!res.audioBase64) {
       throw new Error('Server tidak mengembalikan data audio TTS.');
@@ -757,10 +775,13 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       const updated = await generateAndAttachTtsForClip(activeEdl, clip);
       await refreshProjectAssets(activeEdl.projectId);
       const isMock = activeTtsConfig.providerId === 'mock';
+      const isElevenLabs = activeTtsConfig.providerId === 'elevenlabs';
       commitEdl(
         updated,
         isMock
           ? `Audio placeholder [SIMULASI MOCK] berhasil dibuat secara lokal (tanpa jaringan) untuk "${clip.label || clip.id}".`
+          : isElevenLabs
+          ? `Suara narasi TTS ElevenLabs berhasil dibuat dengan ${activeTtsConfig.model.trim() || DEFAULT_ELEVENLABS_MODEL} dan disimpan ke IndexedDB untuk "${clip.label || clip.id}".`
           : `Suara narasi TTS berhasil dibuat dengan ${activeTtsConfig.model.trim()} dan disimpan ke IndexedDB untuk "${clip.label || clip.id}".`
       );
     } catch (err) {
@@ -800,10 +821,13 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       }
       await refreshProjectAssets(workingEdl.projectId);
       const isMock = activeTtsConfig.providerId === 'mock';
+      const isElevenLabs = activeTtsConfig.providerId === 'elevenlabs';
       commitEdl(
         workingEdl,
         isMock
           ? `Berhasil membuat ${generatedCount} audio placeholder [SIMULASI MOCK] (tanpa jaringan) ke IndexedDB.`
+          : isElevenLabs
+          ? `Berhasil membuat ${generatedCount} audio narasi TTS ElevenLabs ke IndexedDB.`
           : `Berhasil membuat ${generatedCount} audio narasi TTS OpenRouter ke IndexedDB.`
       );
     } catch (err) {
@@ -1801,6 +1825,8 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                     <td className="py-2 pr-2 font-mono text-[11px] text-emerald-300">
                       {activeTtsConfig.providerId === 'mock'
                         ? '[SIMULASI MOCK] Audio sunyi lokal (tanpa ID model)'
+                        : activeTtsConfig.providerId === 'elevenlabs'
+                        ? `${activeTtsConfig.model.trim() || DEFAULT_ELEVENLABS_MODEL} (Voice: ${activeTtsConfig.voice.trim() || 'kosong'})`
                         : activeTtsConfig.model.trim() || 'belum diatur'}
                     </td>
                     <td className="py-2 text-[11px] text-slate-400">{label('model_settings')}</td>

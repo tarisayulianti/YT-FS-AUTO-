@@ -21,6 +21,7 @@ export interface ServerEnv {
   enableNousOAuth: boolean;
   apinexApiKey: string;
   customApiKey: string;
+  elevenlabsApiKey: string;
   rateLimitPerMin: number;
   strictRateLimitPerMin: number;
   dailyCallCap: number;
@@ -280,6 +281,7 @@ export function getEnv(): ServerEnv {
     enableNousOAuth: (process.env.ENABLE_NOUS_OAUTH ?? '').trim().toLowerCase() === 'true',
     apinexApiKey: (process.env.APINEX_API_KEY ?? '').trim(),
     customApiKey: (process.env.CUSTOM_API_KEY ?? '').trim(),
+    elevenlabsApiKey: (process.env.ELEVENLABS_API_KEY ?? '').trim(),
     rateLimitPerMin: parsePositiveInt(process.env.RATE_LIMIT_PER_MIN, 20),
     strictRateLimitPerMin: parsePositiveInt(process.env.STRICT_RATE_LIMIT_PER_MIN, 6),
     dailyCallCap: parsePositiveInt(process.env.DAILY_CALL_CAP, 300),

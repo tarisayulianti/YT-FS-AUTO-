@@ -67,10 +67,11 @@ export const LABELS: Record<string, string> = {
   model: 'Analisis Model AI',
   manual: 'Edit Manual',
 
-  // ProviderId
+  // ProviderId & TtsProviderId
   mock: 'Mock (Simulasi)',
   gemini: 'Google Gemini',
   openrouter: 'OpenRouter',
+  elevenlabs: 'ElevenLabs',
   nous: 'Nous Portal',
   apinex: 'APInex',
   custom: 'Provider Kustom',

@@ -9,6 +9,8 @@ import {
   ProviderIdSchema,
   RevisionFeedbackSchema,
   StyleProfileSchema,
+  TtsProviderIdSchema,
+  type TtsProviderId,
 } from './schemas';
 import { styleAnalystIn } from './agentInputs';
 
@@ -188,23 +190,42 @@ export interface NousModelsResponse {
   models: ProviderModelItem[];
 }
 
-export const TtsGenerateRequestSchema = z.object({
-  providerId: ProviderIdSchema,
-  model: z
-    .string()
-    .trim()
-    .min(1, 'Model TTS belum dikonfigurasi di Pengaturan Model.')
-    .max(120)
-    .regex(MODEL_ID_REGEX, 'ID model TTS mengandung karakter tidak valid.'),
-  text: z.string().trim().min(1, 'Teks narasi TTS tidak boleh kosong.').max(6000),
-  voice: z.string().trim().min(1).max(64).default('alloy'),
-  instructions: z.string().trim().max(1500).optional(),
-  format: z.enum(['mp3', 'wav']).default('mp3'),
-});
+export const TtsGenerateRequestSchema = z
+  .object({
+    providerId: TtsProviderIdSchema,
+    model: z
+      .string()
+      .trim()
+      .max(120)
+      .refine((v) => v === '' || MODEL_ID_REGEX.test(v), {
+        message: 'ID model TTS mengandung karakter tidak valid.',
+      })
+      .default(''),
+    text: z.string().trim().min(1, 'Teks narasi TTS tidak boleh kosong.').max(6000),
+    voice: z.string().trim().max(64).optional(),
+    instructions: z.string().trim().max(1500).optional(),
+    format: z.enum(['mp3', 'wav']).default('mp3'),
+  })
+  .superRefine((val, ctx) => {
+    if (val.providerId === 'openrouter' && !val.model.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['model'],
+        message: 'Model TTS belum dikonfigurasi di Pengaturan Model.',
+      });
+    }
+    if (val.providerId === 'elevenlabs' && !(val.voice ?? '').trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['voice'],
+        message: 'Voice ID ElevenLabs tidak boleh kosong.',
+      });
+    }
+  });
 export type TtsGenerateRequest = z.infer<typeof TtsGenerateRequestSchema>;
 
 export interface TtsGenerateResponse {
-  providerId: z.infer<typeof ProviderIdSchema>;
+  providerId: TtsProviderId;
   model: string;
   voice: string;
   format: 'mp3' | 'wav';

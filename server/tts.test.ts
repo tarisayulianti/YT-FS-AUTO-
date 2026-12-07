@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
 import { resetAuthStateForTests } from './auth';
+import { callElevenLabsTts } from './providers/elevenlabs';
 import { callOpenRouterTts, wrapPcm16AsWav } from './providers/openrouter';
 import { registerRoutes } from './routes';
 
@@ -240,3 +241,270 @@ test('POST /api/tts/generate terbuka langsung tanpa AccessGate, memvalidasi prov
   );
   resetAuthStateForTests();
 });
+
+test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidasi allowlist model_id & voice ID, dan meneruskan error upstream', async () => {
+  // 1. Key belum ada -> error jelas
+  await withEnv({ ELEVENLABS_API_KEY: undefined }, async () => {
+    await assert.rejects(
+      () =>
+        callElevenLabsTts({
+          text: 'Tes tanpa key',
+          voice: 'zvwdXkM826FoslKWg6qW',
+          model: 'eleven_multilingual_v2',
+        }),
+      /ELEVENLABS_API_KEY belum terkonfigurasi di environment server/
+    );
+  });
+
+  await withEnv({ ELEVENLABS_API_KEY: 'el-test-secret-key' }, async () => {
+    // 2. Voice ID kosong -> error jelas
+    await assert.rejects(
+      () =>
+        callElevenLabsTts({
+          text: 'Tes tanpa voice',
+          voice: '   ',
+          model: 'eleven_multilingual_v2',
+        }),
+      /Voice ID ElevenLabs tidak boleh kosong/
+    );
+
+    // 3. Model di luar allowlist -> ditolak dengan error jelas
+    await assert.rejects(
+      () =>
+        callElevenLabsTts({
+          text: 'Tes model ilegal',
+          voice: 'zvwdXkM826FoslKWg6qW',
+          model: 'model_tidak_sah_xyz',
+        }),
+      /tidak didukung/
+    );
+
+    // 4. Sukses memanggil api.elevenlabs.io dengan header & body yang benar
+    const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x01]);
+    let capturedUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> = {};
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(mp3Bytes, {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    };
+
+    const res = await callElevenLabsTts(
+      {
+        text: 'Halo penonton Shorts Indonesia',
+        voice: 'zvwdXkM826FoslKWg6qW',
+      },
+      mockFetch
+    );
+
+    assert.equal(
+      capturedUrl,
+      'https://api.elevenlabs.io/v1/text-to-speech/zvwdXkM826FoslKWg6qW'
+    );
+    assert.equal(capturedHeaders['xi-api-key'], 'el-test-secret-key');
+    assert.equal(capturedHeaders['content-type'], 'application/json');
+    assert.equal(capturedBody.text, 'Halo penonton Shorts Indonesia');
+    assert.equal(capturedBody.model_id, 'eleven_multilingual_v2');
+    assert.deepEqual(capturedBody.voice_settings, {
+      stability: 0.5,
+      similarity_boost: 0.75,
+    });
+    assert.equal(res.format, 'mp3');
+    assert.equal(res.mimeType, 'audio/mpeg');
+    assert.equal(res.model, 'eleven_multilingual_v2');
+    assert.deepEqual(new Uint8Array(Buffer.from(res.audioBase64, 'base64')), mp3Bytes);
+
+    // 5. Error upstream ElevenLabs diteruskan apa adanya (mis. voice not found / kuota habis)
+    await assert.rejects(
+      () =>
+        callElevenLabsTts(
+          {
+            text: 'Tes voice tidak ditemukan',
+            voice: 'voiceSalah123',
+            model: 'eleven_v3',
+          },
+          async () =>
+            new Response(
+              JSON.stringify({
+                detail: {
+                  status: 'voice_not_found',
+                  message: 'A voice with the voice_id voiceSalah123 was not found.',
+                },
+              }),
+              { status: 404, headers: { 'Content-Type': 'application/json' } }
+            )
+        ),
+      /voice_id voiceSalah123 was not found/
+    );
+
+    await assert.rejects(
+      () =>
+        callElevenLabsTts(
+          {
+            text: 'Tes kuota habis',
+            voice: 'zvwdXkM826FoslKWg6qW',
+            model: 'eleven_turbo_v2_5',
+          },
+          async () =>
+            new Response(
+              JSON.stringify({
+                detail: {
+                  status: 'quota_exceeded',
+                  message: 'This request exceeds your character quota.',
+                },
+              }),
+              { status: 429, headers: { 'Content-Type': 'application/json' } }
+            )
+        ),
+      /exceeds your character quota/
+    );
+  });
+});
+
+test('POST /api/tts/generate cabang elevenlabs: validasi key/voice/model, penerusan error upstream, dan respons base64 identik dengan OpenRouter', async () => {
+  resetAuthStateForTests();
+  const prevFetch = globalThis.fetch;
+
+  await withEnv(
+    {
+      HOST: '127.0.0.1',
+      ELEVENLABS_API_KEY: undefined,
+      STRICT_RATE_LIMIT_PER_MIN: '60',
+      RATE_LIMIT_PER_MIN: '120',
+    },
+    async () => {
+      await withServer(async (baseUrl) => {
+        const jsonHeaders = { 'Content-Type': 'application/json' };
+
+        // 1. Key belum ada -> 400 capability_missing
+        const noKeyRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            providerId: 'elevenlabs',
+            model: 'eleven_multilingual_v2',
+            text: 'Halo',
+            voice: 'zvwdXkM826FoslKWg6qW',
+          }),
+        });
+        assert.equal(noKeyRes.status, 400);
+        const noKeyBody = (await noKeyRes.json()) as { error: { message: string } };
+        assert.ok(
+          noKeyBody.error.message.includes('ELEVENLABS_API_KEY belum terkonfigurasi di environment server')
+        );
+      });
+    }
+  );
+
+  await withEnv(
+    {
+      HOST: '127.0.0.1',
+      ELEVENLABS_API_KEY: 'el-route-test-key',
+      STRICT_RATE_LIMIT_PER_MIN: '60',
+      RATE_LIMIT_PER_MIN: '120',
+    },
+    async () => {
+      await withServer(async (baseUrl) => {
+        const jsonHeaders = { 'Content-Type': 'application/json' };
+
+        // 2. Voice ID kosong -> 400
+        const emptyVoiceRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            providerId: 'elevenlabs',
+            model: 'eleven_multilingual_v2',
+            text: 'Halo',
+            voice: '',
+          }),
+        });
+        assert.equal(emptyVoiceRes.status, 400);
+
+        // 3. Model di luar allowlist -> 400
+        const badModelRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            providerId: 'elevenlabs',
+            model: 'eleven_unknown_model',
+            text: 'Halo',
+            voice: 'zvwdXkM826FoslKWg6qW',
+          }),
+        });
+        assert.equal(badModelRes.status, 400);
+
+        // 4. Sukses memanggil ElevenLabs & bentuk respons sama dengan OpenRouter
+        const sampleMp3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0xaa, 0xbb]);
+        let upstreamUrl = '';
+        let upstreamApiKey = '';
+        let upstreamPayload: Record<string, unknown> = {};
+
+        globalThis.fetch = async (input, init) => {
+          const url = String(input);
+          if (url.startsWith('https://api.elevenlabs.io/')) {
+            upstreamUrl = url;
+            const hdrs = new Headers(init?.headers);
+            upstreamApiKey = hdrs.get('xi-api-key') ?? '';
+            upstreamPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+            return new Response(sampleMp3, {
+              status: 200,
+              headers: { 'Content-Type': 'audio/mpeg' },
+            });
+          }
+          return prevFetch(input, init);
+        };
+
+        try {
+          const okRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: JSON.stringify({
+              providerId: 'elevenlabs',
+              model: 'eleven_multilingual_v2',
+              text: 'Narasi ElevenLabs Indonesia',
+              voice: 'zvwdXkM826FoslKWg6qW',
+              format: 'mp3',
+            }),
+          });
+          assert.equal(okRes.status, 200);
+          assert.equal(
+            upstreamUrl,
+            'https://api.elevenlabs.io/v1/text-to-speech/zvwdXkM826FoslKWg6qW'
+          );
+          assert.equal(upstreamApiKey, 'el-route-test-key');
+          assert.equal(upstreamPayload.model_id, 'eleven_multilingual_v2');
+          assert.equal(upstreamPayload.text, 'Narasi ElevenLabs Indonesia');
+          assert.deepEqual(upstreamPayload.voice_settings, {
+            stability: 0.5,
+            similarity_boost: 0.75,
+          });
+
+          const okBody = (await okRes.json()) as Record<string, unknown>;
+          assert.deepEqual(
+            Object.keys(okBody).sort(),
+            ['audioBase64', 'format', 'latencyMs', 'mimeType', 'model', 'providerId', 'voice'].sort()
+          );
+          assert.equal(okBody.providerId, 'elevenlabs');
+          assert.equal(okBody.model, 'eleven_multilingual_v2');
+          assert.equal(okBody.voice, 'zvwdXkM826FoslKWg6qW');
+          assert.equal(okBody.format, 'mp3');
+          assert.equal(okBody.mimeType, 'audio/mpeg');
+          assert.deepEqual(
+            new Uint8Array(Buffer.from(String(okBody.audioBase64), 'base64')),
+            sampleMp3
+          );
+        } finally {
+          globalThis.fetch = prevFetch;
+        }
+      });
+    }
+  );
+  resetAuthStateForTests();
+});
+

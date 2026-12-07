@@ -16,6 +16,7 @@ import {
   REVISABLE_AGENT_IDS,
   SEARCH_MODES,
   TIMEOUT_LIMIT_MS,
+  TTS_PROVIDER_IDS,
 } from './constants';
 import { DraftTitleThumbnailBriefSchema } from './titleThumbnail';
 import { VideoAnalyticsEntrySchema } from './analyticsLoop';
@@ -40,6 +41,9 @@ export type SearchMode = z.infer<typeof SearchModeSchema>;
 
 export const ProviderIdSchema = z.enum(PROVIDER_IDS);
 export type ProviderId = z.infer<typeof ProviderIdSchema>;
+
+export const TtsProviderIdSchema = z.enum(TTS_PROVIDER_IDS);
+export type TtsProviderId = z.infer<typeof TtsProviderIdSchema>;
 
 export const CertaintyLevelSchema = z.enum(CERTAINTY_LEVELS);
 export type CertaintyLevel = z.infer<typeof CertaintyLevelSchema>;
@@ -385,7 +389,7 @@ export const RevisionFeedbackSchema = z.object({
 export type RevisionFeedback = z.infer<typeof RevisionFeedbackSchema>;
 
 export const TtsConfigSchema = z.object({
-  providerId: ProviderIdSchema.default('openrouter'),
+  providerId: TtsProviderIdSchema.default('openrouter'),
   model: z
     .string()
     .max(120)
@@ -393,7 +397,7 @@ export const TtsConfigSchema = z.object({
       message:
         'ID model TTS hanya boleh berisi huruf, angka, titik, garis bawah, titik dua, garis miring, dan tanda hubung.',
     }),
-  voice: z.string().trim().min(1).max(64).default('alloy'),
+  voice: z.string().trim().max(64).default('alloy'),
   format: z.enum(['mp3', 'wav']).default('mp3'),
 });
 export type TtsConfig = z.infer<typeof TtsConfigSchema>;
