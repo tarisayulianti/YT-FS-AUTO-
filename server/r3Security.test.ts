@@ -381,6 +381,7 @@ test('R3-06: HOST non-loopback menonaktifkan OAuth Nous, menerapkan allowlist im
   const prevAllowlist = process.env.GEMINI_MODEL_ALLOWLIST;
   const prevGeminiKey = process.env.GEMINI_API_KEY;
   const prevTrustProxy = process.env.TRUST_PROXY;
+  const prevAccessCode = process.env.APP_ACCESS_CODE;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fs-r3-06-'));
   fs.writeFileSync(path.join(tmpDir, 'index.html'), '<!doctype html><html><body>ok</body></html>');
 
@@ -398,6 +399,7 @@ test('R3-06: HOST non-loopback menonaktifkan OAuth Nous, menerapkan allowlist im
     process.env.GEMINI_MODEL_ALLOWLIST = '';
     process.env.GEMINI_API_KEY = 'dummy-gemini-key-for-test';
     process.env.TRUST_PROXY = 'true';
+    process.env.APP_ACCESS_CODE = 'r3-06-gate-secret';
     resetAuthStateForTests();
 
     const app = await createApp({ distDir: tmpDir });
@@ -408,7 +410,7 @@ test('R3-06: HOST non-loopback menonaktifkan OAuth Nous, menerapkan allowlist im
     const base = `http://127.0.0.1:${(listening.address() as AddressInfo).port}`;
 
     // Peringatan startup wajib tercatat untuk HOST non-loopback dan TRUST_PROXY=true
-    assert.ok(warnLogs.some((l) => l.includes('Server terekspos ke jaringan tanpa gerbang akses')));
+    assert.ok(warnLogs.some((l) => l.includes('Server terekspos ke jaringan dengan gerbang APP_ACCESS_CODE aktif')));
     assert.ok(warnLogs.some((l) => l.includes('TRUST_PROXY=true')));
 
     // x-powered-by dinonaktifkan dan header keamanan produksi terpasang
@@ -417,8 +419,18 @@ test('R3-06: HOST non-loopback menonaktifkan OAuth Nous, menerapkan allowlist im
     assert.equal(healthRes.headers.get('x-frame-options'), 'DENY');
     assert.ok(healthRes.headers.get('content-security-policy')?.includes("default-src 'self'"));
 
+    const loginRes = await fetch(`${base}/api/access/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'r3-06-gate-secret' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginBody = (await loginRes.json()) as { token?: string };
+    assert.ok(loginBody.token);
+    const authHeader = { Authorization: `Bearer ${loginBody.token}` };
+
     // /api/oauth/nous/* mati (404 invalid_request) saat non-loopback tanpa ENABLE_NOUS_OAUTH=true
-    const nousRes = await fetch(`${base}/api/oauth/nous/status`);
+    const nousRes = await fetch(`${base}/api/oauth/nous/status`, { headers: authHeader });
     assert.equal(nousRes.status, 404);
     const nousBody = (await nousRes.json()) as { error?: { code?: string } };
     assert.equal(nousBody.error?.code, 'invalid_request');
@@ -454,7 +466,7 @@ test('R3-06: HOST non-loopback menonaktifkan OAuth Nous, menerapkan allowlist im
     for (let i = 0; i < 7; i += 1) {
       const r = await fetch(`${base}/api/providers/test`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeader },
         body: JSON.stringify({ providerId: 'mock', model: 'mock-sim-v1' }),
       });
       if (r.status === 429) {
@@ -483,6 +495,8 @@ test('R3-06: HOST non-loopback menonaktifkan OAuth Nous, menerapkan allowlist im
     else process.env.GEMINI_API_KEY = prevGeminiKey;
     if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
     else process.env.TRUST_PROXY = prevTrustProxy;
+    if (prevAccessCode === undefined) delete process.env.APP_ACCESS_CODE;
+    else process.env.APP_ACCESS_CODE = prevAccessCode;
     resetAuthStateForTests();
   }
 });
@@ -714,5 +728,211 @@ test('R3-18a & R3-18f: buildSystemPrompt menangani variasi pembatas injeksi, Kno
     fs.rmSync(emptyDistDir, { recursive: true, force: true });
     if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = prevNodeEnv;
+  }
+});
+
+test('Auth Gate: fail-closed non-loopback, loopback warning, tanpa session -> 401, 5x kode salah -> 429 terkunci, login benar -> sukses', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevHost = process.env.HOST;
+  const prevAccessCode = process.env.APP_ACCESS_CODE;
+  const prevTrustProxy = process.env.TRUST_PROXY;
+  const prevWarn = console.warn;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fs-auth-gate-'));
+  fs.writeFileSync(path.join(tmpDir, 'index.html'), '<!doctype html><html><body>ok</body></html>');
+
+  const warnLogs: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args.map(String).join(' '));
+  };
+
+  let openServer: ReturnType<Awaited<ReturnType<typeof createApp>>['listen']> | undefined;
+  let gatedServer: ReturnType<Awaited<ReturnType<typeof createApp>>['listen']> | undefined;
+
+  try {
+    process.env.NODE_ENV = 'production';
+    process.env.TRUST_PROXY = '1';
+    resetAuthStateForTests();
+
+    // 1. Fail-closed: HOST non-loopback tanpa APP_ACCESS_CODE menolak start
+    process.env.HOST = '0.0.0.0';
+    process.env.APP_ACCESS_CODE = '';
+    await assert.rejects(
+      () => createApp({ distDir: tmpDir }),
+      /APP_ACCESS_CODE/
+    );
+
+    // 2. HOST loopback tanpa APP_ACCESS_CODE jalan tanpa gate & mencatat peringatan keras
+    process.env.HOST = '127.0.0.1';
+    process.env.APP_ACCESS_CODE = '';
+    warnLogs.length = 0;
+    const openApp = await createApp({ distDir: tmpDir });
+    openServer = await new Promise<ReturnType<typeof openApp.listen>>((resolve) => {
+      const s = openApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    assert.ok(
+      warnLogs.some((l) => l.includes('auth_gate_disabled') && l.includes('PERINGATAN KEAMANAN')),
+      'Loopback tanpa APP_ACCESS_CODE harus mencatat peringatan keras di log'
+    );
+
+    const openBase = `http://127.0.0.1:${(openServer.address() as AddressInfo).port}`;
+    const openStatusRes = await fetch(`${openBase}/api/access/status`);
+    assert.equal(openStatusRes.status, 200);
+    assert.deepEqual(await openStatusRes.json(), { gateEnabled: false, authenticated: true });
+
+    const openProvidersRes = await fetch(`${openBase}/api/providers/status`);
+    assert.equal(openProvidersRes.status, 200);
+
+    openServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => openServer!.close(() => resolve()));
+    openServer = undefined;
+
+    // 3. Server dengan APP_ACCESS_CODE aktif
+    process.env.HOST = '0.0.0.0';
+    process.env.APP_ACCESS_CODE = 'kode-rahasia-studio-99';
+    resetAuthStateForTests();
+
+    const gatedApp = await createApp({ distDir: tmpDir });
+    gatedServer = await new Promise<ReturnType<typeof gatedApp.listen>>((resolve) => {
+      const s = gatedApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base = `http://127.0.0.1:${(gatedServer.address() as AddressInfo).port}`;
+
+    // /api/healthz & /api/access/status tetap dapat diakses
+    const healthRes = await fetch(`${base}/api/healthz`);
+    assert.equal(healthRes.status, 200);
+
+    const lockedStatusRes = await fetch(`${base}/api/access/status`);
+    assert.equal(lockedStatusRes.status, 200);
+    assert.deepEqual(await lockedStatusRes.json(), { gateEnabled: true, authenticated: false });
+
+    // Tanpa session -> 401 JSON pada semua /api/* selain /healthz dan /access/*
+    for (const target of [
+      { url: '/api/providers/status', method: 'GET' },
+      { url: '/api/agent/run', method: 'POST' },
+      { url: '/api/tidak-ada', method: 'GET' },
+    ]) {
+      const unauthRes = await fetch(`${base}${target.url}`, {
+        method: target.method,
+        headers: target.method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        body: target.method === 'POST' ? '{}' : undefined,
+      });
+      assert.equal(unauthRes.status, 401, `${target.url} tanpa session harus mengembalikan 401`);
+      const body = (await unauthRes.json()) as { error?: { code?: string } };
+      assert.equal(body.error?.code, 'unauthorized');
+    }
+
+    // 4. 5x kode salah dari satu IP -> terkunci 15 menit dan mengembalikan 429
+    const bruteIp = '203.0.113.10';
+    for (let i = 1; i <= 4; i += 1) {
+      const failRes = await fetch(`${base}/api/access/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': bruteIp,
+        },
+        body: JSON.stringify({ code: 'kode-salah' }),
+      });
+      assert.equal(failRes.status, 401, `Percobaan salah #${i} harus 401`);
+    }
+
+    const fifthFailRes = await fetch(`${base}/api/access/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': bruteIp,
+      },
+      body: JSON.stringify({ code: 'kode-salah' }),
+    });
+    assert.equal(fifthFailRes.status, 429, 'Kegagalan ke-5 harus mengunci IP dan mengembalikan 429');
+    const fifthBody = (await fifthFailRes.json()) as { error?: { code?: string } };
+    assert.equal(fifthBody.error?.code, 'auth_locked');
+
+    // Bahkan dengan kode benar, IP yang terkunci tetap mendapat 429
+    const lockedRightRes = await fetch(`${base}/api/access/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': bruteIp,
+      },
+      body: JSON.stringify({ code: 'kode-rahasia-studio-99' }),
+    });
+    assert.equal(lockedRightRes.status, 429);
+
+    // 5. Login benar dari IP valid -> 200, Bearer + httpOnly cookie, akses API sukses, lalu logout mencabut sesi
+    const validIp = '203.0.113.50';
+    const verifyOkRes = await fetch(`${base}/api/access/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': validIp,
+      },
+      body: JSON.stringify({ code: 'kode-rahasia-studio-99' }),
+    });
+    assert.equal(verifyOkRes.status, 200);
+    const setCookieHeader = verifyOkRes.headers.get('set-cookie') ?? '';
+    assert.ok(setCookieHeader.includes('fs_session='), 'Set-Cookie harus menyertakan fs_session');
+    assert.ok(setCookieHeader.toLowerCase().includes('httponly'), 'Cookie sesi wajib HttpOnly');
+
+    const verifyJson = (await verifyOkRes.json()) as {
+      ok?: boolean;
+      gateEnabled?: boolean;
+      token?: string;
+    };
+    assert.equal(verifyJson.ok, true);
+    assert.equal(verifyJson.gateEnabled, true);
+    assert.ok(verifyJson.token && verifyJson.token.length >= 20);
+    assert.equal(JSON.stringify(verifyJson).includes('kode-rahasia-studio-99'), false);
+
+    // Akses dengan Authorization: Bearer
+    const statusAuthRes = await fetch(`${base}/api/access/status`, {
+      headers: { Authorization: `Bearer ${verifyJson.token}` },
+    });
+    assert.deepEqual(await statusAuthRes.json(), { gateEnabled: true, authenticated: true });
+
+    const providersOkRes = await fetch(`${base}/api/providers/status`, {
+      headers: { Authorization: `Bearer ${verifyJson.token}` },
+    });
+    assert.equal(providersOkRes.status, 200);
+
+    // Akses dengan cookie httpOnly
+    const cookiePair = setCookieHeader.split(';')[0];
+    const cookieProvidersRes = await fetch(`${base}/api/providers/status`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(cookieProvidersRes.status, 200);
+
+    // Logout mencabut token & menghapus cookie
+    const logoutRes = await fetch(`${base}/api/access/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${verifyJson.token}` },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.ok((logoutRes.headers.get('set-cookie') ?? '').includes('Max-Age=0'));
+
+    const afterLogoutRes = await fetch(`${base}/api/providers/status`, {
+      headers: { Authorization: `Bearer ${verifyJson.token}` },
+    });
+    assert.equal(afterLogoutRes.status, 401);
+  } finally {
+    console.warn = prevWarn;
+    if (openServer) {
+      openServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => openServer!.close(() => resolve()));
+    }
+    if (gatedServer) {
+      gatedServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => gatedServer!.close(() => resolve()));
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevHost === undefined) delete process.env.HOST;
+    else process.env.HOST = prevHost;
+    if (prevAccessCode === undefined) delete process.env.APP_ACCESS_CODE;
+    else process.env.APP_ACCESS_CODE = prevAccessCode;
+    if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTrustProxy;
+    resetAuthStateForTests();
   }
 });

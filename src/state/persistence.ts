@@ -11,6 +11,7 @@ import {
   PipelineRunSchema,
   StyleProfileSchema,
   StyleReferenceSchema,
+  TtsConfigSchema,
   type AgentModelConfig,
   type AgentResult,
   type ChannelProfile,
@@ -20,8 +21,11 @@ import {
   type PipelineRun,
   type StyleProfile,
   type StyleReference,
+  type TtsConfig,
 } from '../../shared/schemas';
 import { label } from '../config/labels';
+import { clearTimelineState } from './timelineEngine';
+import { clearAllAssets } from './assetManager';
 
 export const STORAGE_KEY = 'faceless_studio_state_v1';
 export const CORRUPT_BACKUP_KEY = 'faceless_studio_state_corrupt_backup_v1';
@@ -34,6 +38,7 @@ export interface PersistedAppData {
   styleProfiles: StyleProfile[];
   styleReferences: StyleReference[];
   modelConfigs: AgentModelConfig[];
+  ttsConfig?: TtsConfig;
   knowledge: KnowledgeBlock[];
   history: HistoryEntry[];
   activeRun: PipelineRun | null;
@@ -371,6 +376,8 @@ export function clearLocalData(): void {
   } catch {
     // Abaikan jika browser memblokir localStorage
   }
+  clearTimelineState();
+  void clearAllAssets().catch(() => {});
 }
 
 export interface MergeModelConfigsReport {
@@ -498,6 +505,7 @@ export function load(): { data: Partial<PersistedAppData> | null; warning?: stri
     trySection('styleProfiles', 'Profil Gaya', z.array(StyleProfileSchema));
     trySection('styleReferences', 'Referensi Gaya', z.array(StyleReferenceSchema));
     trySection('modelConfigs', 'Pengaturan Model', z.array(AgentModelConfigSchema));
+    trySection('ttsConfig', 'Konfigurasi TTS', TtsConfigSchema);
     trySection('knowledge', 'Blok Pengetahuan', z.array(KnowledgeBlockSchema));
 
     // Validasi Riwayat Run per entri agar satu entri cacat tidak menghapus entri lain yang sehat (F-20)
@@ -577,6 +585,7 @@ export function buildRawExportPayload(data: PersistedAppData): RawExportPayload 
     styleProfiles: data.styleProfiles,
     styleReferences: data.styleReferences,
     modelConfigs: data.modelConfigs,
+    ...(data.ttsConfig ? { ttsConfig: data.ttsConfig } : {}),
     knowledge: data.knowledge,
     history: normalizedHistory,
     ...(data.lastIdeas ? { lastIdeas: data.lastIdeas } : {}),
@@ -693,6 +702,16 @@ function parseRecoveryExport(rec: Record<string, unknown>):
     }
   };
 
+  if (rec.ttsConfig !== undefined) {
+    const checkedTts = TtsConfigSchema.safeParse(rec.ttsConfig);
+    if (checkedTts.success) {
+      partialData.ttsConfig = checkedTts.data;
+      keptSections.push('ttsConfig');
+    } else {
+      droppedSections.push('Konfigurasi TTS');
+    }
+  }
+
   tryRecoveryOptional('lastIdeas', 'Hasil Riset Terakhir');
   tryRecoveryOptional('lastAudit', 'Hasil Audit Terakhir');
   tryRecoveryOptional('lastAnalysis', 'Hasil Analitik Terakhir');
@@ -716,6 +735,7 @@ function parseRecoveryExport(rec: Record<string, unknown>):
     styleProfiles: partialData.styleProfiles ?? [],
     styleReferences: partialData.styleReferences ?? [],
     modelConfigs: partialData.modelConfigs ?? [],
+    ...(partialData.ttsConfig ? { ttsConfig: partialData.ttsConfig } : {}),
     knowledge: partialData.knowledge ?? [],
     history: partialData.history ?? [],
     ...(partialData.lastIdeas ? { lastIdeas: partialData.lastIdeas } : {}),

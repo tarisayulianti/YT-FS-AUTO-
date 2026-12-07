@@ -13,6 +13,8 @@ import {
 import { styleAnalystIn } from './agentInputs';
 
 export const API_ERROR_CODES = [
+  'unauthorized',
+  'auth_locked',
   'invalid_request',
   'capability_missing',
   'payload_too_large',
@@ -27,6 +29,8 @@ export const API_ERROR_CODES = [
 export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
 
 export const ERROR_HTTP_STATUS: Record<ApiErrorCode, number> = {
+  unauthorized: 401,
+  auth_locked: 429,
   invalid_request: 400,
   capability_missing: 400,
   payload_too_large: 413,
@@ -166,6 +170,7 @@ export interface ProviderModelItem {
   ownedBy?: string;
   contextLength?: number;
   inputModalities?: string[];
+  outputModalities?: string[];
   supportsStructuredOutput?: boolean;
   promptPricePerMillion?: number;
   completionPricePerMillion?: number;
@@ -181,5 +186,51 @@ export interface NousModelsResponse {
   providerId?: z.infer<typeof ProviderIdSchema>;
   fetchedAt?: string;
   models: ProviderModelItem[];
+}
+
+export const TtsGenerateRequestSchema = z.object({
+  providerId: ProviderIdSchema,
+  model: z
+    .string()
+    .trim()
+    .min(1, 'Model TTS belum dikonfigurasi di Pengaturan Model.')
+    .max(120)
+    .regex(MODEL_ID_REGEX, 'ID model TTS mengandung karakter tidak valid.'),
+  text: z.string().trim().min(1, 'Teks narasi TTS tidak boleh kosong.').max(6000),
+  voice: z.string().trim().min(1).max(64).default('alloy'),
+  instructions: z.string().trim().max(1500).optional(),
+  format: z.enum(['mp3', 'wav']).default('mp3'),
+});
+export type TtsGenerateRequest = z.infer<typeof TtsGenerateRequestSchema>;
+
+export interface TtsGenerateResponse {
+  providerId: z.infer<typeof ProviderIdSchema>;
+  model: string;
+  voice: string;
+  format: 'mp3' | 'wav';
+  mimeType: string;
+  audioBase64: string;
+  latencyMs: number;
+}
+
+export const AccessVerifyRequestSchema = z.object({
+  code: z.string().min(1, 'Kode akses wajib diisi.').max(256, 'Kode akses terlalu panjang.'),
+});
+export type AccessVerifyRequest = z.infer<typeof AccessVerifyRequestSchema>;
+
+export interface AccessStatusResponse {
+  gateEnabled: boolean;
+  authenticated: boolean;
+}
+
+export interface AccessVerifyResponse {
+  ok: true;
+  gateEnabled: boolean;
+  token?: string;
+  expiresAt?: string;
+}
+
+export interface AccessLogoutResponse {
+  ok: true;
 }
 

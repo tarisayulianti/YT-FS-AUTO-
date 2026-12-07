@@ -5,9 +5,11 @@ import {
   NousDevicePollRequestSchema,
   ProviderTestRequestSchema,
   StyleAnalyzeRequestSchema,
+  TtsGenerateRequestSchema,
   type ApiErrorBody,
   type ProviderTestResponse,
   type ProvidersStatusResponse,
+  type TtsGenerateResponse,
 } from '../shared/api';
 import type { ProviderId } from '../shared/schemas';
 import { SAMPLE_INPUTS, SAMPLE_PROFILE_FOR_TEST } from '../shared/agentInputs';
@@ -17,11 +19,15 @@ import {
   consumeModelCall,
   DailyCapError,
   getDailyCallUsage,
+  handleAccessLogout,
+  handleAccessStatus,
+  handleAccessVerify,
   rateLimiter,
+  requireAppAccess,
   strictRateLimiter,
 } from './auth';
 import { extractSafeErrorLogMeta, logCall } from './logger';
-import { getEnv, isLoopbackHost } from './config';
+import { getEnv, isLoopbackHost, isModelAllowedByServer } from './config';
 import {
   disconnectNousOAuth,
   fetchNousModels,
@@ -30,7 +36,11 @@ import {
   startNousDeviceFlow,
 } from './providers/nousAuth';
 import { fetchApinexModels } from './providers/apinex';
-import { fetchOpenRouterModels } from './providers/openrouter';
+import {
+  callOpenRouterTts,
+  fetchOpenRouterModels,
+  openrouterProvider,
+} from './providers/openrouter';
 import { getProvider, listStatus } from './providers/registry';
 import { ProviderCallError, sanitizeErrorMessage } from './providers/types';
 import { analyzeReference } from './styleAnalyzer';
@@ -129,12 +139,18 @@ export function registerRoutes(app: Express): void {
     next();
   });
 
-  // Urutan pemrosesan: Rate Limit -> Health -> Validasi -> Eksekusi
+  // Urutan pemrosesan: Rate Limit -> Health & Access -> Auth Gate -> Validasi -> Eksekusi
   api.use(rateLimiter);
 
   api.get('/healthz', (_req: Request, res: Response) => {
     res.json({ ok: true });
   });
+
+  api.get('/access/status', handleAccessStatus);
+  api.post('/access/verify', handleAccessVerify);
+  api.post('/access/logout', handleAccessLogout);
+
+  api.use(requireAppAccess);
 
   api.get('/providers/status', (_req: Request, res: Response) => {
     const usage = getDailyCallUsage();
@@ -377,6 +393,90 @@ export function registerRoutes(app: Express): void {
       const result = await analyzeReference(parsed.data, { signal: ac.signal });
       res.json(result);
     } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  api.post('/tts/generate', strictRateLimiter, async (req: Request, res: Response) => {
+    const ac = bindRequestAbort(req, res);
+    const start = Date.now();
+    let providerIdForLog: ProviderId = 'openrouter';
+    try {
+      const parsed = TtsGenerateRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppApiError(
+          'invalid_request',
+          400,
+          `Payload TTS tidak valid: ${parsed.error.issues
+            .map((i) => `${i.path.join('.') || 'root'}: ${i.message}`)
+            .join('; ')}`
+        );
+      }
+
+      const { providerId, model, text, voice, instructions, format } = parsed.data;
+      providerIdForLog = providerId;
+
+      if (providerId !== 'openrouter') {
+        throw new AppApiError(
+          'capability_missing',
+          400,
+          `Pembuatan suara narasi TTS hanya didukung melalui provider OpenRouter saat ini (diterima: "${providerId}"). Atur di Pengaturan Model.`
+        );
+      }
+
+      if (!openrouterProvider.isAvailable()) {
+        throw new AppApiError(
+          'capability_missing',
+          400,
+          'Provider OpenRouter belum tersedia karena OPENROUTER_API_KEY belum terkonfigurasi di environment server.'
+        );
+      }
+
+      const policyCheck = isModelAllowedByServer('openrouter', model);
+      if (!policyCheck.allowed) {
+        throw new AppApiError(
+          'invalid_request',
+          400,
+          `Model TTS "${model}" tidak termasuk dalam allowlist model OpenRouter di server (${policyCheck.allowlist.join(', ')}).`
+        );
+      }
+
+      consumeModelCall();
+
+      const ttsResult = await callOpenRouterTts({
+        model,
+        text,
+        voice,
+        instructions,
+        format,
+        signal: ac.signal,
+      });
+
+      logCall({
+        agentId: 'tts',
+        providerId: 'openrouter',
+        status: 'ok',
+        latencyMs: ttsResult.latencyMs,
+      });
+
+      const responseBody: TtsGenerateResponse = {
+        providerId: 'openrouter',
+        model,
+        voice,
+        format: ttsResult.format,
+        mimeType: ttsResult.mimeType,
+        audioBase64: ttsResult.audioBase64,
+        latencyMs: ttsResult.latencyMs,
+      };
+      res.json(responseBody);
+    } catch (err) {
+      logCall({
+        agentId: 'tts',
+        providerId: providerIdForLog,
+        status: 'error',
+        latencyMs: Date.now() - start,
+        ...extractSafeErrorLogMeta(err),
+      });
       handleRouteError(res, err);
     }
   });

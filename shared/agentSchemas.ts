@@ -61,19 +61,30 @@ export const researcherOut = z.object({
 });
 export type ResearcherOutput = z.infer<typeof researcherOut>;
 
-export const scriptwriterOut = z.object({
-  hooks: z.array(z.string()).length(3),
-  script: z.array(
-    z.object({
-      section: z.string(),
-      durationSec: z.number().min(1),
-      narration: z.string(),
-      onScreenText: z.string(),
-    })
-  ),
-  cta: z.string(),
-  estimatedDurationSec: z.number().min(1),
-});
+export const scriptwriterOut = z
+  .object({
+    hooks: z.array(z.string()).length(3),
+    script: z.array(
+      z.object({
+        section: z.string(),
+        durationSec: z.number().min(1),
+        narration: z.string(),
+        onScreenText: z.string(),
+      })
+    ),
+    cta: z.string(),
+    estimatedDurationSec: z.number().min(1),
+  })
+  .superRefine((data, ctx) => {
+    const firstSecDuration = data.script[0]?.durationSec ?? 0;
+    if (firstSecDuration > 30) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Hook naskah wajib tercakup dalam 30 detik pertama (durasi section pertama melebihi 30 detik).',
+        path: ['script', 0, 'durationSec'],
+      });
+    }
+  });
 export type ScriptwriterOutput = z.infer<typeof scriptwriterOut>;
 
 export const visualOut = z.object({

@@ -399,6 +399,52 @@ async function executeSingleStep(
   }
 }
 
+async function runScriptQaCheck(
+  run: PipelineRun,
+  ctx: PipelineContext,
+  activeStyle: StyleProfile | undefined
+): Promise<{ ok: boolean; run: PipelineRun }> {
+  const scriptOutput = run.steps.scriptwriter.result?.output as ScriptwriterOutput | undefined;
+  if (!scriptOutput) return { ok: true, run };
+
+  try {
+    const firstSecDuration = scriptOutput.script[0]?.durationSec ?? 0;
+    if (firstSecDuration > 30) {
+      const blockedRun: PipelineRun = {
+        ...run,
+        status: 'blocked',
+        steps: {
+          ...run.steps,
+          compliance: {
+            status: 'failed',
+            error: 'Gerbang QA Naskah menolak: Durasi section pertama (hook) melebihi 30 detik pertama naskah (> 30s).',
+          },
+        },
+      };
+      ctx.onRunUpdate(blockedRun);
+      return { ok: false, run: blockedRun };
+    }
+
+    if (!scriptOutput.script || scriptOutput.script.length === 0) {
+      throw new Error('Naskah kosong atau struktur section faktual tidak valid.');
+    }
+
+    return { ok: true, run };
+  } catch (err) {
+    const errorMsg = err instanceof Error ? err.message : 'Error pada pemeriksaan QA Naskah.';
+    const blockedRun: PipelineRun = {
+      ...run,
+      status: 'blocked',
+      steps: {
+        ...run.steps,
+        compliance: { status: 'failed', error: errorMsg },
+      },
+    };
+    ctx.onRunUpdate(blockedRun);
+    return { ok: false, run: blockedRun };
+  }
+}
+
 function finalizeRun(
   run: PipelineRun,
   ctx: PipelineContext,
@@ -407,7 +453,7 @@ function finalizeRun(
   const lastVerdict = run.complianceRounds[run.complianceRounds.length - 1];
   const complianceSkipped = run.steps.compliance.status === 'skipped';
   const finalStatus: PipelineRun['status'] =
-    !complianceSkipped && lastVerdict?.verdict === 'reject' ? 'blocked' : 'completed';
+    !complianceSkipped && lastVerdict && lastVerdict.verdict !== 'pass' ? 'blocked' : 'completed';
 
   const completedRun: PipelineRun = {
     ...run,
@@ -545,6 +591,14 @@ async function continueDeterministicPipeline(
           return outcome.run;
         }
         run = outcome.run;
+
+        if (stepId === 'scriptwriter') {
+          const qaRes = await runScriptQaCheck(run, ctx, activeStyle);
+          if (!qaRes.ok) {
+            return qaRes.run;
+          }
+          run = qaRes.run;
+        }
 
         if (stepId === 'compliance') {
           const compOut = outcome.result.output as ComplianceOutput;
@@ -715,8 +769,8 @@ export function skipStep(
   if (activePipelineLock) {
     return Promise.reject(new Error('Masih ada satu proses pipeline yang sedang berjalan.'));
   }
-  if (stepId === 'scriptwriter') {
-    return Promise.reject(new Error('Langkah Penulis Naskah tidak dapat dilewati.'));
+  if (stepId === 'scriptwriter' || stepId === 'compliance') {
+    return Promise.reject(new Error('Langkah Penulis Naskah dan Kepatuhan (Compliance) tidak dapat dilewati.'));
   }
 
   const updatedPendingRevision = run.pendingRevision

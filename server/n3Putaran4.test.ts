@@ -469,6 +469,7 @@ test('N3-06: GET /api/providers/nous/models mengembalikan 404 saat HOST non-loop
   const prevNodeEnv = process.env.NODE_ENV;
   const prevHost = process.env.HOST;
   const prevEnableNous = process.env.ENABLE_NOUS_OAUTH;
+  const prevAccessCode = process.env.APP_ACCESS_CODE;
   const prevWarn = console.warn;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fs-n3-06-'));
   fs.writeFileSync(path.join(tmpDir, 'index.html'), '<!doctype html><html><body>ok</body></html>');
@@ -481,7 +482,16 @@ test('N3-06: GET /api/providers/nous/models mengembalikan 404 saat HOST non-loop
       const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
     });
     servers.push(s);
-    return `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+    const base = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+    const verifyRes = await fetch(`${base}/api/access/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'n3-06-gate-secret' }),
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyJson = (await verifyRes.json()) as { token?: string };
+    assert.ok(verifyJson.token);
+    return { base, authHeader: { Authorization: `Bearer ${verifyJson.token}` } };
   };
 
   const prevFetch = globalThis.fetch;
@@ -490,10 +500,13 @@ test('N3-06: GET /api/providers/nous/models mengembalikan 404 saat HOST non-loop
     process.env.NODE_ENV = 'production';
     process.env.HOST = '0.0.0.0';
     process.env.ENABLE_NOUS_OAUTH = 'false';
+    process.env.APP_ACCESS_CODE = 'n3-06-gate-secret';
     resetAuthStateForTests();
 
-    const baseBlocked = await startServer();
-    const resNousBlocked = await fetch(`${baseBlocked}/api/providers/nous/models`);
+    const blocked = await startServer();
+    const resNousBlocked = await fetch(`${blocked.base}/api/providers/nous/models`, {
+      headers: blocked.authHeader,
+    });
     assert.equal(resNousBlocked.status, 404);
     const bodyBlocked = (await resNousBlocked.json()) as { error?: { code?: string } };
     assert.equal(bodyBlocked.error?.code, 'invalid_request');
@@ -506,13 +519,15 @@ test('N3-06: GET /api/providers/nous/models mengembalikan 404 saat HOST non-loop
         status: 200,
       });
     }) as typeof fetch;
-    const resOrOk = await fetch(`${baseBlocked}/api/providers/openrouter/models`);
+    const resOrOk = await fetch(`${blocked.base}/api/providers/openrouter/models`, {
+      headers: blocked.authHeader,
+    });
     assert.equal(resOrOk.status, 200);
 
     // Kontrol negatif 2: ENABLE_NOUS_OAUTH=true mengizinkan GET /api/providers/nous/models
     process.env.ENABLE_NOUS_OAUTH = 'true';
     resetAuthStateForTests();
-    const baseAllowed = await startServer();
+    const allowed = await startServer();
     globalThis.fetch = (async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.startsWith('http://127.0.0.1:')) return prevFetch(input, init);
@@ -520,7 +535,9 @@ test('N3-06: GET /api/providers/nous/models mengembalikan 404 saat HOST non-loop
         status: 200,
       });
     }) as typeof fetch;
-    const resNousAllowed = await fetch(`${baseAllowed}/api/providers/nous/models`);
+    const resNousAllowed = await fetch(`${allowed.base}/api/providers/nous/models`, {
+      headers: allowed.authHeader,
+    });
     assert.notEqual(resNousAllowed.status, 404);
   } finally {
     globalThis.fetch = prevFetch;
@@ -536,6 +553,8 @@ test('N3-06: GET /api/providers/nous/models mengembalikan 404 saat HOST non-loop
     else process.env.HOST = prevHost;
     if (prevEnableNous === undefined) delete process.env.ENABLE_NOUS_OAUTH;
     else process.env.ENABLE_NOUS_OAUTH = prevEnableNous;
+    if (prevAccessCode === undefined) delete process.env.APP_ACCESS_CODE;
+    else process.env.APP_ACCESS_CODE = prevAccessCode;
     resetAuthStateForTests();
   }
 });

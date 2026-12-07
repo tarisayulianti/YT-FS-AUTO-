@@ -4,6 +4,7 @@ import {
   BookOpen,
   Clapperboard,
   Cpu,
+  Film,
   Lightbulb,
   Menu,
   Palette,
@@ -61,6 +62,13 @@ export const NAV_ITEMS: NavItem[] = [
     subtitle: 'Pipeline deterministik 1 video lengkap beserta riwayat run',
     tooltip: 'Buat paket video lengkap dari naskah, visual, packaging, pemeriksaan kepatuhan, hingga QC akhir.',
     icon: Clapperboard,
+  },
+  {
+    id: 'assembly',
+    label: 'Rakit Video',
+    subtitle: 'Impor paket ke EDL, kelola aset IndexedDB per shot, & preview timeline browser',
+    tooltip: 'Susun EDL multitrack, unggah aset media per shot ke IndexedDB, dan putar pratinjau komposisi tanpa render.',
+    icon: Film,
   },
   {
     id: 'audit',
