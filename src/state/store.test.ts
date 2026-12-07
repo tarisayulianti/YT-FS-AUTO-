@@ -201,3 +201,33 @@ test('R3-18e: isPipelineLocked() aktif saat pipeline berjalan dan menolak ekseku
   assert.equal(isPipelineLocked(), false);
 });
 
+test('APPLY_ALL_MOCK_PRESET mengatur 8 agent & TTS ke mock sambil menjaga model OpenRouter lama tetap tersimpan', () => {
+  const initial = buildDefaultState();
+  const withOpenRouterTts = appReducer(initial, {
+    type: 'UPDATE_TTS_CONFIG',
+    patch: {
+      providerId: 'openrouter',
+      model: 'openai/gpt-4o-mini-tts',
+      voice: 'nova',
+      format: 'mp3',
+    },
+  });
+
+  const allMockState = appReducer(withOpenRouterTts, { type: 'APPLY_ALL_MOCK_PRESET' });
+  assert.equal(allMockState.modelConfigs.length, 8);
+  assert.equal(
+    allMockState.modelConfigs.every((c) => c.providerId === 'mock'),
+    true
+  );
+  assert.equal(allMockState.ttsConfig?.providerId, 'mock');
+  assert.equal(allMockState.ttsConfig?.model, 'openai/gpt-4o-mini-tts');
+  assert.equal(allMockState.ttsConfig?.voice, 'nova');
+
+  // Kembali ke OpenRouter langsung memulihkan model lama
+  const backToOpenRouter = appReducer(allMockState, {
+    type: 'UPDATE_TTS_CONFIG',
+    patch: { providerId: 'openrouter' },
+  });
+  assert.equal(backToOpenRouter.ttsConfig?.providerId, 'openrouter');
+  assert.equal(backToOpenRouter.ttsConfig?.model, 'openai/gpt-4o-mini-tts');
+});

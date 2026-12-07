@@ -532,9 +532,7 @@ export const ModelSettings: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() =>
-              dispatch({ type: 'SET_MODEL_CONFIGS', configs: MODEL_PRESETS.all_mock() })
-            }
+            onClick={() => dispatch({ type: 'APPLY_ALL_MOCK_PRESET' })}
             className="rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 shrink-0"
           >
             Aktifkan Preset Semua Mock
@@ -976,7 +974,7 @@ export const ModelSettings: React.FC = () => {
       {/* Preset Cepat Provider Semua Agent */}
       <Card
         title="Preset Cepat Konfigurasi Model"
-        description="Alihkan seluruh 8 agent ke Gemini atau Mode Simulasi Mock dalam satu klik."
+        description="Alihkan seluruh 8 agent ke Gemini atau Mode Simulasi Mock (termasuk provider TTS menjadi Mock) dalam satu klik."
         tooltip="Status 'Campuran' muncul secara otomatis bila Anda mengubah provider salah satu agent secara individu."
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -996,9 +994,7 @@ export const ModelSettings: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() =>
-                dispatch({ type: 'SET_MODEL_CONFIGS', configs: MODEL_PRESETS.all_mock() })
-              }
+              onClick={() => dispatch({ type: 'APPLY_ALL_MOCK_PRESET' })}
               className={`rounded-lg border px-4 py-2 text-xs font-semibold transition-colors ${
                 activePreset === 'all_mock'
                   ? 'border-amber-500/60 bg-amber-500/20 text-amber-200'
@@ -1025,9 +1021,10 @@ export const ModelSettings: React.FC = () => {
         </div>
       </Card>
 
-      {/* Konfigurasi Model Suara Narasi (TTS — OpenRouter) */}
+      {/* Konfigurasi Model Suara Narasi (TTS — OpenRouter / Mock) */}
       {(() => {
         const ttsCfg = state.ttsConfig ?? DEFAULT_TTS_CONFIG;
+        const isMockTts = ttsCfg.providerId === 'mock';
         const openrouterInfo = statusData?.providers.find((p) => p.id === 'openrouter');
         const openrouterCatalog = providerCatalogs.openrouter?.models ?? [];
         const audioCatalogModels = openrouterCatalog.filter(
@@ -1037,34 +1034,36 @@ export const ModelSettings: React.FC = () => {
         );
         const freeOpenrouterCatalogIds = openrouterCatalog.filter((m) => m.isFree).map((m) => m.id);
         const ttsWarnings: string[] = [];
-        if (openrouterInfo && !openrouterInfo.available) {
-          ttsWarnings.push(
-            `Provider OpenRouter belum tersedia di server (${openrouterInfo.statusNote}).`
-          );
-        }
-        if (ttsCfg.model.trim() && openrouterInfo?.modelPolicy) {
-          const policyEval = evaluateModelPolicy(
-            openrouterInfo.modelPolicy,
-            'openrouter',
-            ttsCfg.model.trim(),
-            freeOpenrouterCatalogIds
-          );
-          if (!policyEval.allowed) {
-            const allowedText =
-              policyEval.allowlist.length > 0
-                ? policyEval.allowlist.join(', ')
-                : 'lihat OPENROUTER_MODEL_ALLOWLIST di server';
+        if (!isMockTts) {
+          if (openrouterInfo && !openrouterInfo.available) {
             ttsWarnings.push(
-              `Model TTS "${ttsCfg.model}" tidak diizinkan kebijakan server saat ini (${allowedText}).`
+              `Provider OpenRouter belum tersedia di server (${openrouterInfo.statusNote}).`
             );
+          }
+          if (ttsCfg.model.trim() && openrouterInfo?.modelPolicy) {
+            const policyEval = evaluateModelPolicy(
+              openrouterInfo.modelPolicy,
+              'openrouter',
+              ttsCfg.model.trim(),
+              freeOpenrouterCatalogIds
+            );
+            if (!policyEval.allowed) {
+              const allowedText =
+                policyEval.allowlist.length > 0
+                  ? policyEval.allowlist.join(', ')
+                  : 'lihat OPENROUTER_MODEL_ALLOWLIST di server';
+              ttsWarnings.push(
+                `Model TTS "${ttsCfg.model}" tidak diizinkan kebijakan server saat ini (${allowedText}).`
+              );
+            }
           }
         }
 
         return (
           <Card
-            title="Konfigurasi Model Suara Narasi (TTS — OpenRouter)"
-            description="Menentukan model OpenRouter yang digunakan halaman Rakit Video saat menghasilkan suara narasi (TTS) per klip voice. Tidak ada ID model TTS yang di-hardcode."
-            tooltip="Gunakan tombol 'Muat Model Gratis' pada kartu OpenRouter di atas untuk melihat daftar model aktif dari katalog OpenRouter."
+            title="Konfigurasi Model Suara Narasi (TTS — OpenRouter / Mock)"
+            description="Menentukan provider dan model yang digunakan halaman Rakit Video saat menghasilkan suara narasi (TTS) per klip voice. Pilih Mock (Simulasi) untuk uji pipeline tanpa jaringan/ID model, atau OpenRouter untuk suara asli."
+            tooltip="Nilai ID model OpenRouter Anda tetap tersimpan walau beralih ke Mock (Simulasi), dan aktif lagi saat kembali ke OpenRouter."
           >
             <div className="space-y-4">
               {ttsWarnings.length > 0 && (
@@ -1081,10 +1080,19 @@ export const ModelSettings: React.FC = () => {
                 </div>
               )}
 
-              {!ttsCfg.model.trim() && (
-                <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-300">
-                  Status model TTS: <strong className="text-amber-300">belum diatur</strong>. Masukkan ID model OpenRouter yang mendukung output audio/TTS untuk mengaktifkan pembuatan suara narasi di Rakit Video.
+              {isMockTts ? (
+                <p className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-100">
+                  Status TTS: <strong className="text-amber-300">Mock (Simulasi) aktif</strong> — tidak memerlukan ID model atau panggilan jaringan; Rakit Video membuat audio placeholder lokal.
+                  {ttsCfg.model.trim()
+                    ? ` Model OpenRouter tersimpan ("${ttsCfg.model.trim()}") tetap dipertahankan.`
+                    : ''}
                 </p>
+              ) : (
+                !ttsCfg.model.trim() && (
+                  <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-300">
+                    Status model TTS: <strong className="text-amber-300">belum diatur</strong>. Masukkan ID model OpenRouter yang mendukung output audio/TTS untuk mengaktifkan pembuatan suara narasi di Rakit Video.
+                  </p>
+                )
               )}
 
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -1107,6 +1115,7 @@ export const ModelSettings: React.FC = () => {
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                   >
                     <option value="openrouter">{label('openrouter')}</option>
+                    <option value="mock">{label('mock')}</option>
                   </select>
                 </div>
 
@@ -1115,22 +1124,29 @@ export const ModelSettings: React.FC = () => {
                     htmlFor="ms-tts-model"
                     className="block text-xs font-medium text-slate-200 mb-1"
                   >
-                    ID Model TTS OpenRouter
+                    {isMockTts
+                      ? 'ID Model TTS OpenRouter (Tersimpan — tidak dibutuhkan di Mock)'
+                      : 'ID Model TTS OpenRouter'}
                   </label>
                   <input
                     id="ms-tts-model"
                     type="text"
                     value={ttsCfg.model}
+                    disabled={isMockTts}
                     onChange={(e) =>
                       dispatch({
                         type: 'UPDATE_TTS_CONFIG',
                         patch: { model: e.target.value },
                       })
                     }
-                    placeholder="Kosong — isi ID model TTS OpenRouter"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
+                    placeholder={
+                      isMockTts
+                        ? 'Tidak dibutuhkan di mode Mock'
+                        : 'Kosong — isi ID model TTS OpenRouter'
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 disabled:opacity-60"
                   />
-                  {openrouterCatalog.length > 0 && (
+                  {!isMockTts && openrouterCatalog.length > 0 && (
                     <select
                       aria-label="Pilih cepat model TTS dari katalog OpenRouter"
                       value={openrouterCatalog.some((m) => m.id === ttsCfg.model) ? ttsCfg.model : ''}

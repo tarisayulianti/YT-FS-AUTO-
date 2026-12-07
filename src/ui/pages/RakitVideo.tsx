@@ -53,10 +53,12 @@ import {
   EDL_TEXT_POSITIONS,
   EDL_TRACKS,
   defaultAspectRatioForPlatform,
+  hasMockTtsInEdl,
   importHistoryToEdl,
   resolveColorGradingFilter,
   resolveTargetRenderDimensions,
   resyncEdlAfterVoiceDurationUpdate,
+  roundSec,
   selectApplicableKnowledgeBlocks,
   toEdlKnowledgeRefs,
   type EdlAspectRatio,
@@ -105,6 +107,7 @@ import {
   selectRotatedMusicTrack,
 } from '../../config/musicLibrary';
 import { decodeAudioDurationSec } from '../../utils/audioDuration';
+import { createSilentWavBlob } from '../../utils/mockTtsAudio';
 import type {
   RenderProgressInfo,
   RenderRunnerFn,
@@ -121,7 +124,7 @@ import {
   type MediaAssetKind,
   type MediaAssetMeta,
 } from '../../state/assetManager';
-import { DEFAULT_TTS_CONFIG } from '../../state/defaults';
+import { DEFAULT_MOCK_MODEL, DEFAULT_TTS_CONFIG } from '../../state/defaults';
 import { useStore } from '../../state/store';
 import {
   addClip,
@@ -612,20 +615,83 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     baseEdl: EdlProject,
     clip: EdlClip
   ): Promise<EdlProject> => {
-    const model = activeTtsConfig.model.trim();
-    if (activeTtsConfig.providerId !== 'openrouter') {
+    const providerId = activeTtsConfig.providerId;
+    if (providerId !== 'openrouter' && providerId !== 'mock') {
       throw new Error(
-        `Pembuatan suara narasi TTS hanya mendukung OpenRouter saat ini. Ubah provider TTS di Pengaturan Model.`
+        'Pembuatan suara narasi TTS hanya mendukung OpenRouter atau Mock (Simulasi). Ubah provider TTS di Pengaturan Model.'
       );
     }
+
+    const text = clip.text?.trim();
+    if (!text) {
+      throw new Error(`Klip voice "${clip.label || clip.id}" belum memiliki teks narasi.`);
+    }
+
+    const cleanBaseLabel = (clip.label || clip.id)
+      .replace(/^\[SIMULASI MOCK\]\s*/i, '')
+      .trim();
+
+    if (providerId === 'mock') {
+      const initialTimestamps =
+        clip.sentenceTimestamps && clip.sentenceTimestamps.length > 0
+          ? clip.sentenceTimestamps
+          : computeSentenceTimestamps(text, clip.startSec, clip.durationSec);
+      const timestampTotalSec = initialTimestamps.reduce(
+        (sum, st) => sum + Math.max(0, st.durationSec),
+        0
+      );
+      const estimatedDurationSec = roundSec(
+        Math.max(0.2, timestampTotalSec > 0 ? timestampTotalSec : clip.durationSec)
+      );
+
+      const audioBlob = createSilentWavBlob(estimatedDurationSec);
+      const measuredDurationSec = await decodeAudioDurationSec(audioBlob);
+      const effectiveDurationSec = measuredDurationSec ?? estimatedDurationSec;
+      const sentenceTimestamps = computeSentenceTimestamps(
+        text,
+        clip.startSec,
+        effectiveDurationSec
+      );
+
+      const saved = await saveAsset({
+        projectId: baseEdl.projectId,
+        clipId: clip.id,
+        file: audioBlob,
+        name: `[SIMULASI MOCK] tts-${clip.id}.wav`,
+        expectedKind: 'audio',
+      });
+
+      const mockLabel = `[SIMULASI MOCK] ${cleanBaseLabel || clip.id}`.slice(0, 200);
+      const withClipAsset = updateClip(baseEdl, clip.id, {
+        sourceType: 'asset',
+        assetId: saved.id,
+        label: mockLabel,
+        assetSource: '[SIMULASI MOCK] Audio placeholder sunyi lokal — bukan suara narasi asli',
+        isMockTts: true,
+        sentenceTimestamps,
+        sentenceTimestampEstimated: true,
+        ...(measuredDurationSec !== null ? { ttsMeasuredDurationSec: measuredDurationSec } : {}),
+      });
+
+      const resyncedEdl = resyncEdlAfterVoiceDurationUpdate(
+        withClipAsset,
+        clip.id,
+        effectiveDurationSec,
+        measuredDurationSec
+      );
+
+      return setEdlTtsAttribution(resyncedEdl, {
+        providerId: 'mock',
+        model: DEFAULT_MOCK_MODEL,
+        voice: activeTtsConfig.voice.trim() || 'alloy',
+      });
+    }
+
+    const model = activeTtsConfig.model.trim();
     if (!model) {
       throw new Error(
         'Model TTS OpenRouter belum diatur di Pengaturan Model. Pilih atau isi ID model TTS terlebih dahulu sebelum membuat suara narasi.'
       );
-    }
-    const text = clip.text?.trim();
-    if (!text) {
-      throw new Error(`Klip voice "${clip.label || clip.id}" belum memiliki teks narasi.`);
     }
 
     const res = await generateTts({
@@ -657,6 +723,9 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     const withClipAsset = updateClip(baseEdl, clip.id, {
       sourceType: 'asset',
       assetId: saved.id,
+      label: cleanBaseLabel || clip.id,
+      assetSource: undefined,
+      isMockTts: false,
       sentenceTimestamps,
       sentenceTimestampEstimated: true,
       ...(measuredDurationSec !== null ? { ttsMeasuredDurationSec: measuredDurationSec } : {}),
@@ -687,9 +756,12 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     try {
       const updated = await generateAndAttachTtsForClip(activeEdl, clip);
       await refreshProjectAssets(activeEdl.projectId);
+      const isMock = activeTtsConfig.providerId === 'mock';
       commitEdl(
         updated,
-        `Suara narasi TTS berhasil dibuat dengan ${activeTtsConfig.model.trim()} dan disimpan ke IndexedDB untuk "${clip.label || clip.id}".`
+        isMock
+          ? `Audio placeholder [SIMULASI MOCK] berhasil dibuat secara lokal (tanpa jaringan) untuk "${clip.label || clip.id}".`
+          : `Suara narasi TTS berhasil dibuat dengan ${activeTtsConfig.model.trim()} dan disimpan ke IndexedDB untuk "${clip.label || clip.id}".`
       );
     } catch (err) {
       setErrorMessage(
@@ -727,9 +799,12 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
         generatedCount += 1;
       }
       await refreshProjectAssets(workingEdl.projectId);
+      const isMock = activeTtsConfig.providerId === 'mock';
       commitEdl(
         workingEdl,
-        `Berhasil membuat ${generatedCount} audio narasi TTS OpenRouter ke IndexedDB.`
+        isMock
+          ? `Berhasil membuat ${generatedCount} audio placeholder [SIMULASI MOCK] (tanpa jaringan) ke IndexedDB.`
+          : `Berhasil membuat ${generatedCount} audio narasi TTS OpenRouter ke IndexedDB.`
       );
     } catch (err) {
       if (generatedCount > 0) {
@@ -1724,7 +1799,9 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                     <td className="py-2 pr-2 font-medium">{label('tts')}</td>
                     <td className="py-2 pr-2 text-slate-300">{label(activeTtsConfig.providerId)}</td>
                     <td className="py-2 pr-2 font-mono text-[11px] text-emerald-300">
-                      {activeTtsConfig.model.trim() || 'belum diatur'}
+                      {activeTtsConfig.providerId === 'mock'
+                        ? '[SIMULASI MOCK] Audio sunyi lokal (tanpa ID model)'
+                        : activeTtsConfig.model.trim() || 'belum diatur'}
                     </td>
                     <td className="py-2 text-[11px] text-slate-400">{label('model_settings')}</td>
                   </tr>
@@ -1977,27 +2054,45 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                         key={clip.id}
                         className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2"
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="text-xs font-semibold text-slate-100">
-                              {clip.label || clip.id}
-                            </p>
-                            <p className="text-[11px] text-slate-400 font-mono tabular-nums">
-                              {label(clip.track)} · {formatTimecode(clip.startSec)} –{' '}
-                              {formatTimecode(clip.startSec + clip.durationSec)} (
-                              {clip.durationSec}s)
-                            </p>
-                          </div>
-                          <span
-                            className={`text-[11px] font-medium ${
-                              assignedAsset ? 'text-emerald-300' : 'text-amber-300'
-                            }`}
-                          >
-                            {assignedAsset
-                              ? `Terisi: ${assignedAsset.name} (${formatBytes(assignedAsset.sizeBytes)})`
-                              : 'Aset media belum tersedia'}
-                          </span>
-                        </div>
+                        {(() => {
+                          const isMockClip = Boolean(
+                            clip.isMockTts ||
+                              clip.label?.includes('[SIMULASI MOCK]') ||
+                              assignedAsset?.name.includes('[SIMULASI MOCK]')
+                          );
+                          return (
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="text-xs font-semibold text-slate-100 flex flex-wrap items-center gap-1.5">
+                                  <span>{clip.label || clip.id}</span>
+                                  {isMockClip && (
+                                    <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                                      [SIMULASI MOCK]
+                                    </span>
+                                  )}
+                                </p>
+                                <p className="text-[11px] text-slate-400 font-mono tabular-nums">
+                                  {label(clip.track)} · {formatTimecode(clip.startSec)} –{' '}
+                                  {formatTimecode(clip.startSec + clip.durationSec)} (
+                                  {clip.durationSec}s)
+                                </p>
+                              </div>
+                              <span
+                                className={`text-[11px] font-medium ${
+                                  assignedAsset
+                                    ? isMockClip
+                                      ? 'text-amber-300'
+                                      : 'text-emerald-300'
+                                    : 'text-amber-300'
+                                }`}
+                              >
+                                {assignedAsset
+                                  ? `Terisi: ${assignedAsset.name} (${formatBytes(assignedAsset.sizeBytes)})`
+                                  : 'Aset media belum tersedia'}
+                              </span>
+                            </div>
+                          );
+                        })()}
 
                         <p className="text-xs text-slate-300">
                           <span className="text-slate-400">Kebutuhan aset: </span>
@@ -3569,6 +3664,17 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
             title="7. Export Center"
             description="Unduh paket produksi akhir: video MP4 tervalidasi, file subtitle SRT/ASS, dan EDL JSON. Setiap format menampilkan status ketersediaan yang jujur."
           >
+            {hasMockTtsInEdl(activeEdl) && (
+              <div
+                role="status"
+                className="mb-3 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                <span>
+                  <strong>Catatan Audio [SIMULASI MOCK]:</strong> Paket ekspor ini memakai audio narasi mock (bukan suara narasi asli). Valid untuk pengujian pipeline; ganti dengan suara asli/OpenRouter sebelum publikasi.
+                </span>
+              </div>
+            )}
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
               {/* MP4 Video */}
               <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between gap-3">
@@ -3588,7 +3694,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                     {renderedVideo
                       ? `Tersedia: ${renderedVideo.target.width}x${renderedVideo.target.height} (${formatBytes(
                           renderedVideo.blob.size
-                        )})${renderStale ? ' · EDL berubah, disarankan render ulang' : ''}`
+                        )})${hasMockTtsInEdl(activeEdl) ? ' · Audio: [SIMULASI MOCK] (bukan suara asli)' : ''}${renderStale ? ' · EDL berubah, disarankan render ulang' : ''}`
                       : renderError
                       ? 'belum tersedia (render terakhir gagal/ditolak validasi)'
                       : 'belum tersedia — jalankan Render Video (MP4) di atas'}
@@ -3729,6 +3835,17 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
               }
             >
               <div className="space-y-3 text-xs">
+                {uploadMetadata.hasMockTtsAudio && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                    <span>
+                      <strong>Audio [SIMULASI MOCK]:</strong> Klip voice pada EDL ini memakai audio placeholder sunyi mock — bukan suara narasi asli.
+                    </span>
+                  </div>
+                )}
                 {copiedMetadataMsg && (
                   <p className="text-emerald-300 font-medium">{copiedMetadataMsg}</p>
                 )}
@@ -3753,7 +3870,9 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                     </p>
                     <p className="text-[10px] text-slate-500">
                       Sumber Chapter:{' '}
-                      {uploadMetadata.usedTtsSentenceTimestamps
+                      {uploadMetadata.hasMockTtsAudio
+                        ? 'Timestamp kalimat estimasi (Audio: [SIMULASI MOCK] — bukan suara asli)'
+                        : uploadMetadata.usedTtsSentenceTimestamps
                         ? 'Timestamp kalimat TTS (Tahap 2)'
                         : 'Fallback waktu section/klip EDL'}
                     </p>

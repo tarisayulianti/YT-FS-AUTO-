@@ -5,6 +5,7 @@ import {
   EdlAspectRatioSchema,
   EdlClipSchema,
   EdlProjectSchema,
+  hasMockTtsInEdl,
   roundSec,
   type EdlClip,
   type EdlProject,
@@ -645,6 +646,20 @@ export function runRenderedVideoQc(
       timeSec: 0,
       title: `${contentPolicyItem.title}: Belum Dikonfirmasi`,
       detail: contentPolicyItem.description,
+      autoFixable: false,
+      autoFixAction: 'none',
+    });
+  }
+
+  // 6. Kejujuran audio mock: valid untuk pengujian pipeline, wajib dicatat sebagai warning non-fatal
+  if (hasMockTtsInEdl(edl)) {
+    pushFinding({
+      category: 'audio',
+      severity: 'medium',
+      timeSec: 0,
+      title: 'Audio narasi mock — bukan suara asli',
+      detail:
+        'Timeline memakai audio placeholder [SIMULASI MOCK] (audio narasi mock — bukan suara asli). Audio ini valid untuk pengujian pipeline, tetapi ganti ke TTS OpenRouter atau rekaman asli sebelum publikasi.',
       autoFixable: false,
       autoFixAction: 'none',
     });
