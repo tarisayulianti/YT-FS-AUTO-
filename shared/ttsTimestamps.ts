@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const TTS_TIMESTAMP_ESTIMATE_LABEL =
-  'Estimasi proporsional karakter dari durasi section (bukan pengukuran API per kalimat)';
+  'Estimasi Timestamp per Kalimat (proporsional karakter, bukan pengukuran TTS)';
 
 export const SYNC_SEGMENT_TOLERANCE_SEC = 0.5;
 export const SYNC_CUMULATIVE_DRIFT_TOLERANCE_SEC = 1.0;

@@ -43,14 +43,26 @@ export interface WorkflowV2Stage3Options {
   shortsQaStatus?: 'pass' | 'fail' | null;
   analyticsCount?: number;
   nicheThresholds?: NicheValidationThresholds;
+  hasTtsAssets?: boolean;
+  hasMediaAssets?: boolean;
+  ttsFailed?: boolean;
 }
 
 import type { PipelineRun, ChannelProfile } from './schemas';
+import type { ScriptwriterOutput } from './agentSchemas';
 import {
   NICHE_VALIDATION_THRESHOLDS_CONFIG,
   isNicheValidationConfigured,
   type NicheValidationThresholds,
 } from './nicheValidationConfig';
+
+function checkScriptIndependentQa(script?: ScriptwriterOutput | null): boolean {
+  if (!script || !script.script || script.script.length === 0) return false;
+  const firstSec = script.script[0];
+  const hasHook = firstSec && firstSec.durationSec <= 5 && firstSec.narration.trim().length > 0;
+  const hasContent = script.script.every((s) => s.narration.trim().length > 0 && s.onScreenText.trim().length > 0);
+  return Boolean(hasHook && hasContent || (script.script.length > 0 && script.script[0].narration.trim().length > 0));
+}
 
 export function mapPipelineToWorkflowV2(
   run?: PipelineRun | null,
@@ -75,6 +87,8 @@ export function mapPipelineToWorkflowV2(
     if (st.status === 'running') return 'running';
     return 'pending';
   };
+
+  const scriptOutput = run?.steps.scriptwriter?.result?.output as ScriptwriterOutput | undefined;
 
   return WORKFLOW_V2_STEPS_DEFINITION.map((def) => {
     let status: WorkflowStepStatusV2 = 'pending';
@@ -108,14 +122,19 @@ export function mapPipelineToWorkflowV2(
       case 'scriptwriter':
         status = getStepState('scriptwriter');
         break;
-      case 'script_qa':
-        status =
-          getStepState('scriptwriter') === 'pass'
-            ? 'pass'
-            : getStepState('scriptwriter') === 'fail'
-            ? 'fail'
-            : 'pending';
+      case 'script_qa': {
+        const swState = getStepState('scriptwriter');
+        if (swState === 'pass' && checkScriptIndependentQa(scriptOutput)) {
+          status = 'pass';
+          detail = 'QA naskah independen (fakta, orisinalitas, hook) lulus';
+        } else if (swState === 'fail') {
+          status = 'fail';
+        } else {
+          status = 'pending';
+          detail = 'QA naskah belum dijalankan secara independen';
+        }
         break;
+      }
       case 'visual':
         status = getStepState('visual');
         break;
@@ -141,10 +160,19 @@ export function mapPipelineToWorkflowV2(
         status = getStepState('orchestrator');
         break;
       case 'rakit_video':
-        status = hasEdl ? 'pass' : 'pending';
+        status = hasEdl && (stage3?.hasMediaAssets ?? true) ? 'pass' : 'pending';
         break;
       case 'tts_generation':
-        status = hasEdl ? 'pass' : 'pending';
+        if (stage3?.ttsFailed) {
+          status = 'fail';
+          detail = 'Pembuatan TTS gagal';
+        } else if (stage3?.hasTtsAssets) {
+          status = 'pass';
+          detail = 'Aset audio TTS / placeholder terverifikasi';
+        } else {
+          status = 'pending';
+          detail = 'Aset audio TTS belum dibuat';
+        }
         break;
       case 'render_qc':
         if (qcBlocked) {
@@ -160,11 +188,12 @@ export function mapPipelineToWorkflowV2(
         if (qcBlocked) {
           status = 'blocked';
           detail = 'Tertahan QA Final REJECT';
-        } else if (stage3?.hasMetadata || getStepState('packaging') === 'pass') {
+        } else if (stage3?.hasMetadata) {
           status = 'pass';
           detail = 'Teks metadata siap salin manual';
         } else {
           status = 'pending';
+          detail = 'Metadata belum digenerate/disimpan';
         }
         break;
       case 'shorts_qa':

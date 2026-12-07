@@ -124,15 +124,9 @@ export function generateUploadMetadata(
   const rawKeywords = params.packaging?.keywords ?? [];
   const tags = Array.from(
     new Set(
-      [
-        ...rawKeywords,
-        ...cleanTitle
-          .split(/[\s:,|-]+/)
-          .filter((w) => w.length >= 4)
-          .slice(0, 5),
-      ]
+      rawKeywords
         .map((t) => t.trim().slice(0, 60))
-        .filter(Boolean)
+        .filter((t) => t && !t.includes('SIMULASI') && !t.includes('MOCK'))
     )
   ).slice(0, 20);
 

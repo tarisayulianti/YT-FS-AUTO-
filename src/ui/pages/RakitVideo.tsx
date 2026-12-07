@@ -1748,12 +1748,15 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                 onChange={(e) => handleSelectSavedOrHistoryEdl(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               >
-                {state.history.map((entry) => (
-                  <option key={entry.id} value={entry.id}>
-                    {entry.input.topic.slice(0, 70)} — {label(entry.input.targetPlatform)} (
-                    {entry.createdAt.slice(0, 10)})
-                  </option>
-                ))}
+                {state.history.map((entry) => {
+                  const isMock = entry.run.steps.scriptwriter.result?.isMock;
+                  const prefix = isMock && !entry.input.topic.includes('[SIMULASI MOCK]') ? '[SIMULASI MOCK] ' : '';
+                  return (
+                    <option key={entry.id} value={entry.id}>
+                      {prefix}{entry.input.topic.slice(0, 70)} — {label(entry.input.targetPlatform)} ({entry.createdAt.slice(0, 10)})
+                    </option>
+                  );
+                })}
               </select>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -3896,10 +3899,8 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                     </p>
                     <p className="text-[10px] text-slate-500">
                       Sumber Chapter:{' '}
-                      {uploadMetadata.hasMockTtsAudio
-                        ? 'Timestamp kalimat estimasi (Audio: [SIMULASI MOCK] — bukan suara asli)'
-                        : uploadMetadata.usedTtsSentenceTimestamps
-                        ? 'Timestamp kalimat TTS (Tahap 2)'
+                      {uploadMetadata.usedTtsSentenceTimestamps || uploadMetadata.hasMockTtsAudio
+                        ? TTS_TIMESTAMP_ESTIMATE_LABEL
                         : 'Fallback waktu section/klip EDL'}
                     </p>
                   </div>

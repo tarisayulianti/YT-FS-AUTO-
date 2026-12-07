@@ -4,7 +4,7 @@ import type { EdlAspectRatio, EdlProject } from './edl';
 import { extractSubtitleCuesFromEdl, type SubtitleCue } from './subtitles';
 
 export const SHORTS_MAX_DURATION_SEC = 60;
-export const SHORTS_HOOK_WINDOW_SEC = 30;
+export const SHORTS_HOOK_WINDOW_SEC = 5;
 
 export const ShortsQaCheckIdSchema = z.enum([
   'duration_max_60s',
@@ -80,7 +80,7 @@ export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport
   const dimensionsVertical =
     params.width !== undefined && params.height !== undefined
       ? params.height > params.width
-      : true;
+      : false;
   const verticalPass = ratioClean === '9:16' && dimensionsVertical;
   const verticalItem: ShortsQaItem = {
     id: 'aspect_vertical_9_16',
