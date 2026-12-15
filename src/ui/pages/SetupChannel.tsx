@@ -1072,7 +1072,7 @@ export const SetupChannel: React.FC = () => {
             >
               Gunakan Template Gaya Bawaan
               {form.visualStyle.mode === 'template' && (
-                <span className="ml-1.5 rounded-full bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold text-sky-200">
+                <span className="ml-1.5 rounded-full bg-sky-500/25 px-1.5 py-0.5 text-[11px] font-bold text-sky-200">
                   ✓ Aktif — dipakai sekarang
                 </span>
               )}
@@ -1110,7 +1110,7 @@ export const SetupChannel: React.FC = () => {
             >
               Gunakan Profil Referensi Gaya
               {form.visualStyle.mode === 'reference' && (
-                <span className="ml-1.5 rounded-full bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold text-sky-200">
+                <span className="ml-1.5 rounded-full bg-sky-500/25 px-1.5 py-0.5 text-[11px] font-bold text-sky-200">
                   ✓ Aktif — dipakai sekarang
                 </span>
               )}

@@ -322,7 +322,7 @@ export const StyleReferences: React.FC = () => {
               className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-xs"
             >
               <p className="flex flex-wrap items-center gap-2">
-                <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold text-amber-200">
                   [CONTOH]
                 </span>
                 <span className="font-semibold text-slate-100">Drama Kafe Malam</span>

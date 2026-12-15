@@ -16,6 +16,10 @@ Semua kunci API dan rahasia disimpan di sisi server (`.env` atau panel Secrets),
 | --- | --- | --- |
 | `PORT` | Port HTTP server Express | `3000` |
 | `HOST` | Alamat bind HTTP server (`127.0.0.1` lokal; `0.0.0.0` untuk container/Cloud Run hanya di balik gateway privat) | `127.0.0.1` |
+| `API_ACCESS_TOKEN` | Token akses API (minimal 16 karakter). Bila diisi, semua `/api/*` (kecuali `/api/healthz`) wajib header `Authorization: Bearer <token>`; UI akan meminta token sekali lalu menyimpannya di browser. **Wajib** bila `HOST` bukan loopback | Kosong |
+| `ALLOWED_HOSTS` | Host tambahan (dipisah koma) yang diizinkan saat mode lokal tanpa token, mis. domain tunnel Anda. Host selain localhost/127.0.0.1/[::1] ditolak (anti DNS-rebinding) | Kosong |
+| `ALLOWED_ORIGINS` | Origin tambahan (dipisah koma) yang diizinkan saat mode tanpa token. Origin lintas-situs lain ditolak | Kosong |
+| `ALLOW_UNAUTHENTICATED_NETWORK` | `true` = izinkan `HOST` non-loopback TANPA token (hanya bila akses sudah dibatasi gateway/VPN tepercaya). Tanpa ini dan tanpa token, server menolak start | `false` |
 | `TRUST_PROXY` | Pengaturan `trust proxy` Express (`false`, atau jumlah hop numerik seperti `1` di Cloud Run; hindari `true` pada jaringan terbuka) | `false` |
 | `GEMINI_API_KEY` | Kunci Google Gemini API (`@google/genai`) | Disiapkan server |
 | `GEMINI_MODEL_ALLOWLIST` | Daftar ID model Gemini yang diizinkan (dipisah koma; saat `HOST` non-loopback dan kosong, otomatis dibatasi hanya ke model default `gemini-4-hydrogen`) | Kosong (`gemini-4-hydrogen` saat non-loopback) |
@@ -54,6 +58,7 @@ npm start        # Menjalankan server produksi (tsx server.ts --prod)
 docker build -t faceless-studio .
 docker run -p 3000:3000 \
   -e HOST="0.0.0.0" \
+  -e API_ACCESS_TOKEN="isi-token-acak-minimal-16-karakter" \
   -e GEMINI_API_KEY="..." \
   -e GEMINI_MODEL_ALLOWLIST="gemini-4-hydrogen" \
   -e TRUST_PROXY="1" \
@@ -61,7 +66,8 @@ docker run -p 3000:3000 \
 ```
 
 Peringatan keamanan & deployment:
-- Aplikasi **tidak mempunyai gerbang login/kode akses bawaan**. Secara bawaan server mengikat ke `127.0.0.1`; jangan expose ke LAN/internet/tunnel publik tanpa autentikasi eksternal, VPN, atau gateway privat, karena siapa pun yang mencapai server dapat memakai endpoint API dan kuota provider.
+- Autentikasi: setel `API_ACCESS_TOKEN` (minimal 16 karakter) untuk semua deployment yang bisa dijangkau dari jaringan. Dengan `HOST` non-loopback (mis. `0.0.0.0` di Docker) dan tanpa token, server **menolak start** kecuali `ALLOW_UNAUTHENTICATED_NETWORK=true` (hanya di balik gateway/VPN tepercaya). Pada mode lokal (`127.0.0.1`) tanpa token, server memeriksa header `Host` dan `Origin` (menutup DNS-rebinding dan permintaan lintas-situs); untuk tunnel/domain sendiri tambahkan ke `ALLOWED_HOSTS`. Token tidak menggantikan HTTPS: tetap pakai reverse proxy HTTPS. Batas harian/rate limit masih berbasis memori dan reset saat restart.
+- Runtime: Node.js 22 atau 24 (Node 20 sudah end-of-life sejak 30 April 2026).
 - Saat `HOST` non-loopback, endpoint `/api/oauth/nous/*` dan katalog `/api/providers/nous/models` otomatis dinonaktifkan (404) kecuali `ENABLE_NOUS_OAUTH=true`, dan model berbayar pilihan user di tab Pengaturan Model tidak ditolak hanya karena allowlist env kosong; allowlist eksplisit melalui variabel lingkungan (`GEMINI_MODEL_ALLOWLIST`, `OPENROUTER_MODEL_ALLOWLIST`, `NOUS_MODEL_ALLOWLIST`), bila diisi operator, tetap mengikat. Perlindungan biaya saat allowlist kosong adalah plafon server: `SERVER_MAX_TOKENS_CAP`, `DAILY_CALL_CAP`, `DAILY_TOKEN_CAP`, dan rate limit. Kebijakan efektif server (`modelPolicy`) dikirim via `/api/providers/status` sehingga UI menampilkan peringatan, memfilter rekomendasi Auto-Konfigurasi, dan memblokir pengiriman model yang akan ditolak server sebelum request dijalankan.
 - Pada Google Cloud Run atau di belakang satu reverse proxy HTTPS tepercaya, set `TRUST_PROXY=1` (angka hop spesifik, bukan `true`) agar `rateLimiter` dan `strictRateLimiter` (`STRICT_RATE_LIMIT_PER_MIN`, default `6`/menit/IP) membaca IP klien asli dari `X-Forwarded-For`. Tanpa reverse proxy, biarkan `TRUST_PROXY=false`.
 - Health check produksi tersedia di `GET /api/healthz` (`{ "ok": true }`).

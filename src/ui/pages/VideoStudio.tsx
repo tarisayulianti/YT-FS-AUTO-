@@ -1682,7 +1682,7 @@ export const VideoStudio: React.FC = () => {
                     </span>
                     <span className="text-slate-400">·</span>
                     <span className="text-amber-300">
-                      Skenario Maks (2 revisi): {callEst.worstCaseCalls} panggilan
+                      Skenario revisi (2 putaran, tanpa retry): {callEst.worstCaseCalls} panggilan
                     </span>
                   </div>
                 </div>

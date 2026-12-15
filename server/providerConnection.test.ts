@@ -86,6 +86,36 @@ test('KONEKSI kunci baru gagal dites: kunci lama yang valid dipulihkan, tidak hi
   });
 });
 
+test('KUNCI file kunci dibaca sekali lalu di-cache; perubahan file dari luar tetap terdeteksi', async () => {
+  await withIsolatedKeys(async () => {
+    const file = process.env.PROVIDER_KEYS_FILE as string;
+    await connectProvider('gemini', FAKE_KEY, async () => ({ latencyMs: 1, message: 'ok' }));
+
+    const realRead = fs.readFileSync;
+    let reads = 0;
+    (fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = ((
+      ...args: Parameters<typeof fs.readFileSync>
+    ) => {
+      if (String(args[0]) === file) reads += 1;
+      return realRead(...args);
+    }) as typeof fs.readFileSync;
+    try {
+      for (let i = 0; i < 10; i += 1) assert.equal(getStoredProviderKey('gemini'), FAKE_KEY);
+      assert.ok(reads <= 1, `file kunci dibaca ${reads} kali untuk 10 pemanggilan`);
+
+      // Edit dari luar proses (tulis ke file baru lalu rename) harus terlihat.
+      const tmp = `${file}.ext`;
+      fs.writeFileSync(tmp, JSON.stringify({ keys: { gemini: 'sk-test-diubah-dari-luar-999' }, disabled: [] }), {
+        mode: 0o600,
+      });
+      fs.renameSync(tmp, file);
+      assert.equal(getStoredProviderKey('gemini'), 'sk-test-diubah-dari-luar-999');
+    } finally {
+      (fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = realRead;
+    }
+  });
+});
+
 test('KONEKSI putuskan kunci app berhasil; koneksi server bisa diputus dari app', async () => {
   await withIsolatedKeys(async () => {
     await connectProvider('nous', FAKE_KEY, async () => ({

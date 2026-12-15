@@ -36,10 +36,46 @@ interface KeyStore {
   disabled: ConnectableProviderId[];
 }
 
+interface StoreCache {
+  file: string;
+  signature: string;
+  store: KeyStore;
+}
+let storeCache: StoreCache | null = null;
+
+const cloneStore = (store: KeyStore): KeyStore => ({
+  keys: { ...store.keys },
+  disabled: [...store.disabled],
+});
+
+/**
+ * Cache parse file kunci. getEnv() memanggil ini berkali-kali per request;
+ * stat murah (path + inode + ukuran + mtime) menggantikan baca+parse tiap kali.
+ * Penulisan app memakai tmp+rename (inode baru) dan edit dari luar ikut
+ * mengubah signature, jadi cache tidak pernah basi.
+ */
 function readStore(): KeyStore {
+  const file = providerKeysFilePath();
+  let signature = 'missing';
+  try {
+    const st = fs.statSync(file);
+    signature = `${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    storeCache = null;
+    return { keys: {}, disabled: [] };
+  }
+  if (storeCache && storeCache.file === file && storeCache.signature === signature) {
+    return cloneStore(storeCache.store);
+  }
+  const fresh = parseStoreFile(file);
+  storeCache = { file, signature, store: cloneStore(fresh) };
+  return fresh;
+}
+
+function parseStoreFile(file: string): KeyStore {
   const out: KeyStore = { keys: {}, disabled: [] };
   try {
-    const raw = fs.readFileSync(providerKeysFilePath(), 'utf8');
+    const raw = fs.readFileSync(file, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object') return out;
     const record = parsed as Record<string, unknown>;
@@ -71,6 +107,7 @@ function writeStore(store: KeyStore): void {
   const tmp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(store), { mode: 0o600 });
   fs.renameSync(tmp, file);
+  storeCache = null;
   try {
     fs.chmodSync(file, 0o600);
   } catch {
