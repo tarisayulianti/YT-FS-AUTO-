@@ -72,6 +72,20 @@ test('KONEKSI tes gagal: kunci dihapus, tidak dianggap terhubung', async () => {
   });
 });
 
+test('KONEKSI kunci baru gagal dites: kunci lama yang valid dipulihkan, tidak hilang', async () => {
+  await withIsolatedKeys(async () => {
+    const OLD_KEY = 'sk-test-kunci-lama-valid-1234567890';
+    await connectProvider('gemini', OLD_KEY, async () => ({ latencyMs: 1, message: 'ok' }));
+    await assert.rejects(
+      connectProvider('gemini', 'sk-test-kunci-baru-salah-0987654321', async () => {
+        throw new Error('401 invalid key');
+      })
+    );
+    assert.equal(getStoredProviderKey('gemini'), OLD_KEY);
+    assert.equal(hasStoredProviderKey('gemini'), true);
+  });
+});
+
 test('KONEKSI putuskan kunci app berhasil; koneksi server bisa diputus dari app', async () => {
   await withIsolatedKeys(async () => {
     await connectProvider('nous', FAKE_KEY, async () => ({

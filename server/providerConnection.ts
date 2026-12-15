@@ -3,6 +3,7 @@ import type { ProviderId } from '../shared/schemas';
 import { hasServerProviderKey, providerConnectionSource } from './config';
 import {
   deleteStoredProviderKey,
+  getStoredProviderKey,
   hasStoredProviderKey,
   isProviderDisabled,
   setProviderDisabled,
@@ -51,8 +52,8 @@ export const defaultConnectionTester: ConnectionTester = async (id) => {
 /**
  * Hubungkan provider: simpan kunci di file server-side, langsung tes.
  * Menghapus penanda "diputus dari app" supaya kunci baru benar-benar dites.
- * Tes gagal = kunci dihapus lagi dan penanda lama dipulihkan, tidak
- * dianggap terhubung. Kunci tidak pernah masuk response/log.
+ * Tes gagal = kunci baru dibuang (kunci lama dari app, bila ada, dipulihkan)
+ * dan penanda lama dipulihkan, tidak dianggap terhubung. Kunci tidak pernah masuk response/log.
  */
 export async function connectProvider(
   id: ConnectableProviderId,
@@ -60,13 +61,16 @@ export async function connectProvider(
   tester: ConnectionTester = defaultConnectionTester
 ): Promise<ConnectionTestResult & { connectionSource: 'app' }> {
   const wasDisabled = isProviderDisabled(id);
+  const previousKey = hasStoredProviderKey(id) ? getStoredProviderKey(id) : '';
   setProviderDisabled(id, false);
   setStoredProviderKey(id, apiKey);
   try {
     const result = await tester(id);
     return { ...result, connectionSource: 'app' };
   } catch (err) {
-    deleteStoredProviderKey(id);
+    // Pulihkan kunci lama dari app (bila ada); kalau tidak ada, hapus kunci baru yang gagal.
+    if (previousKey) setStoredProviderKey(id, previousKey);
+    else deleteStoredProviderKey(id);
     setProviderDisabled(id, wasDisabled);
     if (err instanceof AppApiError || err instanceof ProviderCallError) throw err;
     throw new AppApiError(
