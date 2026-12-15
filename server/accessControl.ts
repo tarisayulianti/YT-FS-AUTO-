@@ -20,6 +20,23 @@ function tokenMatches(provided: string, expected: string): boolean {
   return timingSafeEqual(digest(provided), digest(expected));
 }
 
+/**
+ * ALLOWED_HOSTS mendukung wildcard satu label `*.domain` (mis.
+ * `*.tunnelmole.net`) untuk tunnel yang subdomainnya berganti tiap start.
+ * Wildcard tidak cocok dengan domain telanjangnya dan tidak melintasi label.
+ */
+export function hostAllowed(hostname: string, allowedHosts: string[]): boolean {
+  return allowedHosts.some((pattern) => {
+    if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(1); // ".domain"
+      if (!hostname.endsWith(suffix)) return false;
+      const label = hostname.slice(0, -suffix.length);
+      return label.length > 0 && !label.includes('.');
+    }
+    return hostname === pattern;
+  });
+}
+
 function hostnameOf(hostHeader: string | undefined): string {
   if (!hostHeader) return '';
   try {
@@ -79,7 +96,7 @@ export function apiAccessGuard(req: Request, res: Response, next: NextFunction):
   const hostHeader = req.headers.host;
   if (isLoopbackHost(env.host)) {
     const hostname = hostnameOf(hostHeader);
-    if (!LOOPBACK_HOSTNAMES.includes(hostname) && !env.allowedHosts.includes(hostname)) {
+    if (!LOOPBACK_HOSTNAMES.includes(hostname) && !hostAllowed(hostname, env.allowedHosts)) {
       deny(
         res,
         403,

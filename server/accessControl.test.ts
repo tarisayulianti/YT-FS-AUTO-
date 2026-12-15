@@ -151,6 +151,20 @@ test('ALLOWED_HOSTS mengizinkan tunnel/domain sendiri pada mode lokal', async ()
   });
 });
 
+test('ALLOWED_HOSTS wildcard *.domain: subdomain tunnel lolos, domain telanjang & label ganda ditolak', async () => {
+  await withApp({ ALLOWED_HOSTS: '*.tunnelmole.net' }, async (port) => {
+    const ok = await call(port, '/api/profiles', {
+      Host: 'abc123-ip-1-2-3-4.tunnelmole.net',
+      Origin: 'https://abc123-ip-1-2-3-4.tunnelmole.net',
+    });
+    assert.equal(ok.status, 200);
+    assert.equal((await call(port, '/api/profiles', { Host: 'tunnelmole.net' })).status, 403);
+    assert.equal((await call(port, '/api/profiles', { Host: 'a.b.tunnelmole.net' })).status, 403);
+    assert.equal((await call(port, '/api/profiles', { Host: 'eviltunnelmole.net' })).status, 403);
+    assert.equal((await call(port, '/api/profiles', { Host: 'x.tunnelmole.net.evil.com' })).status, 403);
+  });
+});
+
 test('PUT /api/profiles dari Origin asing tidak menimpa profil', async () => {
   await withApp({}, async (port) => {
     const res = await call(
