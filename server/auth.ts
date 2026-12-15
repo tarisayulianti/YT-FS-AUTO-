@@ -12,6 +12,7 @@ const CLEANUP_INTERVAL_MS = 60_000;
 
 const rateCounters = new Map<string, WindowCounter>();
 const strictRateCounters = new Map<string, WindowCounter>();
+const storageRateCounters = new Map<string, WindowCounter>();
 
 let dailyDateKey = currentDateKey();
 let dailyCallCount = 0;
@@ -43,6 +44,11 @@ export function cleanupExpiredAuthState(now = Date.now()): void {
   for (const [ip, counter] of strictRateCounters.entries()) {
     if (now >= counter.resetAt) {
       strictRateCounters.delete(ip);
+    }
+  }
+  for (const [ip, counter] of storageRateCounters.entries()) {
+    if (now >= counter.resetAt) {
+      storageRateCounters.delete(ip);
     }
   }
 }
@@ -117,6 +123,36 @@ export function strictRateLimiter(req: Request, res: Response, next: NextFunctio
   next();
 }
 
+/**
+ * Batas terpisah (lebih longgar) untuk sinkron penyimpanan: simpan otomatis
+ * browser memanggil rute ini sering, jangan berebut jatah rute model.
+ */
+export function storageRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  const { storageRateLimitPerMin } = getEnv();
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const existing = storageRateCounters.get(ip);
+
+  if (!existing || now >= existing.resetAt) {
+    storageRateCounters.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    next();
+    return;
+  }
+
+  if (existing.count >= storageRateLimitPerMin) {
+    sendApiError(
+      res,
+      429,
+      'rate_limited',
+      `Terlalu banyak permintaan penyimpanan dalam 1 menit (batas ${storageRateLimitPerMin}/menit).`
+    );
+    return;
+  }
+
+  existing.count += 1;
+  next();
+}
+
 export class DailyCapError extends Error {
   readonly code = 'daily_cap' as const;
   readonly httpStatus = 429;
@@ -169,6 +205,7 @@ export function getDailyTokenUsage(): { used: number; cap: number } {
 export function resetAuthStateForTests(): void {
   rateCounters.clear();
   strictRateCounters.clear();
+  storageRateCounters.clear();
   dailyDateKey = currentDateKey();
   dailyCallCount = 0;
   dailyTokenCount = 0;

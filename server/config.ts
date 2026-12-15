@@ -30,6 +30,7 @@ export interface ServerEnv {
   elevenlabsApiKey: string;
   rateLimitPerMin: number;
   strictRateLimitPerMin: number;
+  storageRateLimitPerMin: number;
   dailyCallCap: number;
   dailyTokenCap: number;
   serverMaxTokensCap: number;
@@ -387,6 +388,7 @@ export function getEnv(): ServerEnv {
     ),
     rateLimitPerMin: parsePositiveInt(process.env.RATE_LIMIT_PER_MIN, 20),
     strictRateLimitPerMin: parsePositiveInt(process.env.STRICT_RATE_LIMIT_PER_MIN, 6),
+    storageRateLimitPerMin: parsePositiveInt(process.env.STORAGE_RATE_LIMIT_PER_MIN, 600),
     dailyCallCap: parsePositiveInt(process.env.DAILY_CALL_CAP, 300),
     dailyTokenCap: parsePositiveInt(process.env.DAILY_TOKEN_CAP, 2_000_000),
     serverMaxTokensCap: Math.min(MAX_TOKENS_LIMIT, rawMaxTokensCap),

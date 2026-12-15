@@ -1,6 +1,6 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { dataDir } from './dataDir';
 import {
   ServerProfilesPayloadSchema,
   type ServerProfilesPayload,
@@ -20,7 +20,7 @@ import {
 export function profilesFilePath(): string {
   const override = (process.env.PROFILES_FILE ?? '').trim();
   if (override) return override;
-  return path.join(os.homedir(), '.faceless-studio', 'profiles.json');
+  return path.join(dataDir(), 'profiles.json');
 }
 
 export interface StoredServerProfiles extends ServerProfilesPayload {

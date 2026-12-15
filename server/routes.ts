@@ -30,6 +30,7 @@ import {
   DailyCapError,
   getDailyCallUsage,
   rateLimiter,
+  storageRateLimiter,
   strictRateLimiter,
 } from './auth';
 import { extractSafeErrorLogMeta, logCall } from './logger';
@@ -57,6 +58,7 @@ import {
 } from './styleAnalyzeJobs';
 import { generateKeyframe } from './keyframeExecutor';
 import { AppApiError, validateConfig } from './validation';
+import { createStorageRouter } from './storageRoutes';
 import { isConnectableProviderId, setProviderDisabled } from './providerKeys';
 import { connectProvider, disconnectProvider, reconnectProvider } from './providerConnection';
 import {
@@ -157,6 +159,10 @@ export function registerRoutes(app: Express): void {
     res.setHeader('Cache-Control', 'no-store');
     next();
   });
+
+  // Penyimpanan persisten (kv/aset/backup): batas laju sendiri yang lebih
+  // longgar, tetap di belakang penjaga akses yang sama.
+  api.use('/storage', storageRateLimiter, apiAccessGuard, createStorageRouter(handleRouteError));
 
   // Urutan pemrosesan: Rate Limit -> Health -> Validasi -> Eksekusi
   api.use(rateLimiter);

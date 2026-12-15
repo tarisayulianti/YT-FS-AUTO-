@@ -1,6 +1,6 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { dataDir } from './dataDir';
 
 /**
  * Kunci API yang dipasang user lewat layar Koneksi Pengaturan Model.
@@ -28,7 +28,7 @@ export function isConnectableProviderId(v: string): v is ConnectableProviderId {
 export function providerKeysFilePath(): string {
   const override = (process.env.PROVIDER_KEYS_FILE ?? '').trim();
   if (override) return override;
-  return path.join(os.homedir(), '.faceless-studio', 'provider-keys.json');
+  return path.join(dataDir(), 'provider-keys.json');
 }
 
 interface KeyStore {

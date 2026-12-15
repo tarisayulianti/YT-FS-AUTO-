@@ -62,6 +62,7 @@ import {
 import { decodedBase64ByteLength } from '../../shared/production';
 import { RESEARCH_CACHE_STORAGE_KEY } from './researchCache';
 import { clearAllAssets, countAllAssets } from './assetManager';
+import { flushServerStorage, purgeReplacedLocal } from './serverStorage';
 import {
   ACTORS_CORRUPT_BACKUP_KEY,
   ACTORS_STORAGE_KEY,
@@ -643,6 +644,13 @@ export async function clearLocalData(): Promise<ClearLocalDataResult> {
     }
   }
   clearTimelineState();
+  if (storage) purgeReplacedLocal(storage);
+  // Salinan di server ikut dihapus (server = sumber utama). Penghapusan
+  // dikirim sekarang juga, dan kegagalannya dilaporkan.
+  const stillOnServer = await flushServerStorage();
+  if (stillOnServer.length > 0) {
+    failures.push(`Penghapusan di server belum terkonfirmasi untuk: ${stillOnServer.join(', ')}.`);
+  }
   const metadataCleared = failures.length === 0;
 
   try {

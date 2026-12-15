@@ -51,7 +51,7 @@ export class ClientApiError extends Error {
 async function requestJson<T>(
   path: string,
   options: {
-    method: 'GET' | 'POST' | 'PUT';
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE';
     body?: unknown;
     signal?: AbortSignal;
     keepalive?: boolean;
@@ -196,6 +196,39 @@ export async function putServerProfiles(
       keepalive: options.keepalive,
     })
   );
+}
+
+export interface StorageKvEntry {
+  value: string;
+  updatedAt: string | null;
+}
+
+/** Dokumen aplikasi yang tersimpan di server (cermin localStorage). */
+export async function getStorageKv(signal?: AbortSignal): Promise<Record<string, StorageKvEntry>> {
+  const res = await requestJson<{ entries?: Record<string, Partial<StorageKvEntry>> }>(
+    '/api/storage/kv',
+    { method: 'GET', signal }
+  );
+  const out: Record<string, StorageKvEntry> = {};
+  for (const [key, entry] of Object.entries(res?.entries ?? {})) {
+    if (entry && typeof entry.value === 'string') {
+      out[key] = { value: entry.value, updatedAt: entry.updatedAt ?? null };
+    }
+  }
+  return out;
+}
+
+export async function putStorageKv(key: string, value: string): Promise<void> {
+  await requestJson<unknown>(`/api/storage/kv/${encodeURIComponent(key)}`, {
+    method: 'PUT',
+    body: { value },
+  });
+}
+
+export async function deleteStorageKv(key: string): Promise<void> {
+  await requestJson<unknown>(`/api/storage/kv/${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function getProviderStatus(): Promise<ProvidersStatusResponse> {

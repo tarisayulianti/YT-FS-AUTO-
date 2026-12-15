@@ -1,13 +1,19 @@
 import { createRoot } from 'react-dom/client';
-import App from './App.tsx';
 import './index.css';
 import { ErrorBoundary } from './ui/components/ErrorBoundary';
+import { bootServerStorage } from './state/bootStorage';
 
-createRoot(document.getElementById('root')!).render(
-  <ErrorBoundary>
-    <App />
-  </ErrorBoundary>
-);
+// Data dari server harus sudah masuk cache localStorage SEBELUM state
+// aplikasi dibaca, jadi aplikasi dimuat setelah hidrasi (maks ~6 detik).
+void (async () => {
+  await bootServerStorage();
+  const { default: App } = await import('./App.tsx');
+  createRoot(document.getElementById('root')!).render(
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
+  );
+})();
 
 // Pekerjaan tidak kritis ditunda sampai browser idle agar tidak berebut
 // bandwidth tunnel dengan aset muat awal: font Google (async, font sistem

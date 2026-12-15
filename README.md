@@ -17,6 +17,8 @@ Semua kunci API dan rahasia disimpan di sisi server (`.env` atau panel Secrets),
 | `PORT` | Port HTTP server Express | `3000` |
 | `HOST` | Alamat bind HTTP server (`127.0.0.1` lokal; `0.0.0.0` untuk container/Cloud Run hanya di balik gateway privat) | `127.0.0.1` |
 | `API_ACCESS_TOKEN` | Token akses API (minimal 16 karakter). Bila diisi, semua `/api/*` (kecuali `/api/healthz`) wajib header `Authorization: Bearer <token>`; UI akan meminta token sekali lalu menyimpannya di browser. **Wajib** bila `HOST` bukan loopback | Kosong |
+| `DATA_DIR` | Folder data persisten server: profil, kunci API, state aplikasi, aset media, backup (lihat bagian *Penyimpanan Persisten*) | `~/.faceless-studio` |
+| `BACKUP_KEEP` | Jumlah backup terbaru yang disimpan | `7` |
 | `ALLOWED_HOSTS` | Host tambahan (dipisah koma) yang diizinkan saat mode lokal tanpa token, mis. domain tunnel Anda. Host selain localhost/127.0.0.1/[::1] ditolak (anti DNS-rebinding) | Kosong |
 | `ALLOWED_ORIGINS` | Origin tambahan (dipisah koma) yang diizinkan saat mode tanpa token. Origin lintas-situs lain ditolak | Kosong |
 | `ALLOW_UNAUTHENTICATED_NETWORK` | `true` = izinkan `HOST` non-loopback TANPA token (hanya bila akses sudah dibatasi gateway/VPN tepercaya). Tanpa ini dan tanpa token, server menolak start | `false` |
@@ -57,6 +59,7 @@ npm start        # Menjalankan server produksi (tsx server.ts --prod)
 ```bash
 docker build -t faceless-studio .
 docker run -p 3000:3000 \
+  -v faceless-data:/data \
   -e HOST="0.0.0.0" \
   -e API_ACCESS_TOKEN="isi-token-acak-minimal-16-karakter" \
   -e GEMINI_API_KEY="..." \
@@ -71,6 +74,35 @@ Peringatan keamanan & deployment:
 - Saat `HOST` non-loopback, endpoint `/api/oauth/nous/*` dan katalog `/api/providers/nous/models` otomatis dinonaktifkan (404) kecuali `ENABLE_NOUS_OAUTH=true`, dan model berbayar pilihan user di tab Pengaturan Model tidak ditolak hanya karena allowlist env kosong; allowlist eksplisit melalui variabel lingkungan (`GEMINI_MODEL_ALLOWLIST`, `OPENROUTER_MODEL_ALLOWLIST`, `NOUS_MODEL_ALLOWLIST`), bila diisi operator, tetap mengikat. Perlindungan biaya saat allowlist kosong adalah plafon server: `SERVER_MAX_TOKENS_CAP`, `DAILY_CALL_CAP`, `DAILY_TOKEN_CAP`, dan rate limit. Kebijakan efektif server (`modelPolicy`) dikirim via `/api/providers/status` sehingga UI menampilkan peringatan, memfilter rekomendasi Auto-Konfigurasi, dan memblokir pengiriman model yang akan ditolak server sebelum request dijalankan.
 - Pada Google Cloud Run atau di belakang satu reverse proxy HTTPS tepercaya, set `TRUST_PROXY=1` (angka hop spesifik, bukan `true`) agar `rateLimiter` dan `strictRateLimiter` (`STRICT_RATE_LIMIT_PER_MIN`, default `6`/menit/IP) membaca IP klien asli dari `X-Forwarded-For`. Tanpa reverse proxy, biarkan `TRUST_PROXY=false`.
 - Health check produksi tersedia di `GET /api/healthz` (`{ "ok": true }`).
+
+## Penyimpanan Persisten (tahan restart server/VM dan ganti alamat tunnel)
+
+Semua data pekerjaan disimpan di folder data server (`DATA_DIR`, default `~/.faceless-studio`; di Docker `/data` — pasang sebagai volume). Browser hanya memegang **cache**; server adalah sumber utama, jadi PC dan HP yang membuka server yang sama melihat data yang sama.
+
+```
+<DATA_DIR>/
+  profiles.json         profil channel + preset (sudah ada sebelumnya)
+  provider-keys.json    KUNCI API provider — mode 600, tidak pernah dikirim ke browser, TIDAK masuk backup
+  kv/<kunci>.json       state aplikasi, aktor, timeline EDL, cache riset, dll (cermin localStorage)
+  assets/<id>.bin|json  foto aktor, keyframe, media rakitan (cermin IndexedDB)
+  backups/<id>/         snapshot (kv + aset + profil), rotasi BACKUP_KEEP terbaru
+```
+
+- **Migrasi data browser lama:** saat aplikasi dibuka, bila server belum punya sebuah dokumen dan browser punya, browser mengunggahnya sekali; aset IndexedDB yang belum ada di server juga diunggah di latar belakang. Bila server sudah punya data, **server menang**; isi lokal yang berbeda disimpan dulu di `localStorage` kunci `fs.replacedLocal.<kunci>` supaya tidak hilang diam-diam.
+- **Server mati saat aplikasi dibuka:** aplikasi jalan dari cache browser dan **tidak** menulis ke server sampai halaman dimuat ulang (mencegah cache usang menimpa data server).
+- **Dua perangkat sekaligus:** penulisan terakhir yang menang (tanpa penggabungan). Hindari mengedit di dua perangkat bersamaan; backup menjadi jaring pengaman.
+- **Backup/pulihkan:** backup otomatis dibuat saat server start dan tiap 6 jam bila backup terakhir lebih dari 24 jam. Manual (tambahkan `-H "Authorization: Bearer $API_ACCESS_TOKEN"` bila token aktif):
+
+```bash
+curl -X POST   http://127.0.0.1:3000/api/storage/backups                 # buat backup
+curl           http://127.0.0.1:3000/api/storage/backups                 # daftar
+curl -X POST   http://127.0.0.1:3000/api/storage/backups/<id>/restore    # pulihkan (keadaan sekarang disimpan dulu sebagai "prapulih-...")
+curl           http://127.0.0.1:3000/api/storage/status                  # jumlah data & backup
+```
+
+- **Keamanan kunci API:** `provider-keys.json` mode 600 di folder mode 700, tidak ikut backup/ekspor, tidak dikembalikan lewat API mana pun. Backup berisi data pekerjaan (riwayat, foto aktor) — lindungi folder `DATA_DIR` setara dengan datanya; cadangkan `provider-keys.json` terpisah bila perlu. Semua rute `/api/storage/*` berada di belakang `API_ACCESS_TOKEN`/pemeriksaan Host-Origin yang sama.
+- **Hapus Semua Data Lokal** kini juga menghapus salinan di server (backup tidak ikut dihapus).
+- Batas: ukuran satu dokumen ikut `BODY_LIMIT_MB` (default 10 MB), satu aset maksimum 250 MB.
 
 ## Catatan, Privasi & Asumsi Implementasi
 

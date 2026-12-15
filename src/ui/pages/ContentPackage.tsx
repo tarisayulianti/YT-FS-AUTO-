@@ -144,7 +144,7 @@ export const ContentPackage: React.FC = () => {
             ' (ambang QA belum dikonfigurasi — jangan mengarang angka pengganti).'
           )}{' '}
           Angka ambang ini dari config dan bisa diubah di Pengaturan Model. Pilihan paket
-          disimpan di browser ini saja; Rencana Video membaca pilihan ini dan memakai
+          disimpan di server (dan di-cache di browser ini); Rencana Video membaca pilihan ini dan memakai
           target durasi paket ({selected?.targetDuration ?? '-'}) sebagai durasi run —
           rasio format akhir tetap ikut platform target run.
         </p>

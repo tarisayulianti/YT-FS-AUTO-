@@ -390,7 +390,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             Privasi &amp; Data {privacyOpen ? '(klik untuk tutup)' : '(klik untuk buka)'}
           </summary>
           <p className="mt-2 leading-relaxed text-[11px] text-slate-400">
-            Kunci API dan token OAuth disimpan hanya di server dan tidak dikirim ke browser. Profil channel, pengaturan model, riwayat run, dan metadata aktor disimpan di browser (<code className="text-slate-300">localStorage</code>); foto aktor dan aset media disimpan di IndexedDB browser ini. Ekspor JSON menyertakan metadata aktor, foto referensi terbatas, timeline, aset rakitan terbatas, cache riset, dan bukti lisensi musik. Video mentah tetap di browser; namun prompt, input topik, frame gambar ringkas, metrik tempel, dan kueri pencarian web dikirim ke provider AI pihak ketiga yang Anda pilih (termasuk Gemini, OpenRouter, Nous Portal, atau endpoint kustom) dengan kebijakan retensi data masing-masing penyedia.
+            Kunci API dan token OAuth disimpan hanya di server dan tidak dikirim ke browser. Profil channel, pengaturan model, riwayat run, metadata aktor, timeline, cache riset, foto aktor, dan aset media disimpan di folder data server (tahan restart server dan pergantian alamat tunnel; PC dan HP yang membuka server yang sama melihat data yang sama) dan di-cache di browser ini (<code className="text-slate-300">localStorage</code>/IndexedDB). Bila server tak terjangkau saat aplikasi dibuka, aplikasi memakai cache browser dan tidak menyimpan ke server sampai dimuat ulang. Ekspor JSON menyertakan metadata aktor, foto referensi terbatas, timeline, aset rakitan terbatas, cache riset, dan bukti lisensi musik. Video mentah tetap di browser; namun prompt, input topik, frame gambar ringkas, metrik tempel, dan kueri pencarian web dikirim ke provider AI pihak ketiga yang Anda pilih (termasuk Gemini, OpenRouter, Nous Portal, atau endpoint kustom) dengan kebijakan retensi data masing-masing penyedia.
           </p>
           <div className="mt-3 border-t border-slate-800 pt-3 space-y-2">
             <p className="font-medium text-slate-200">Hapus semua data lokal</p>
@@ -597,7 +597,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 Hapus Semua Data Lokal? (Langkah 1 dari 2)
               </h2>
               <p className="text-xs leading-relaxed text-slate-300">
-                Tindakan ini akan menghapus permanen profil channel, profil gaya, suntingan blok pengetahuan, pengaturan model, seluruh riwayat run, timeline EDL, metadata aktor, foto aktor, dan seluruh aset IndexedDB dari browser ini lalu mengembalikannya ke standar awal. Hasil penghapusan diverifikasi; kegagalan akan dilaporkan.
+                Tindakan ini akan menghapus permanen profil channel, profil gaya, suntingan blok pengetahuan, pengaturan model, seluruh riwayat run, timeline EDL, metadata aktor, foto aktor, dan seluruh aset IndexedDB dari browser ini DAN dari penyimpanan server (salinan server ikut terhapus; backup server di folder data tidak ikut dihapus) lalu mengembalikannya ke standar awal. Hasil penghapusan diverifikasi; kegagalan akan dilaporkan.
               </p>
               <p className="rounded-lg border border-amber-500/40 bg-amber-950/50 px-3 py-2 text-xs text-amber-100 leading-relaxed">
                 Pastikan sudah mengekspor cadangan JSON dulu bila datanya masih dibutuhkan — penghapusan tidak bisa dibatalkan.

@@ -3,6 +3,15 @@
  * JANGAN pernah menyimpan file media ke localStorage.
  */
 
+import {
+  deleteServerAsset,
+  downloadServerAsset,
+  fetchServerAssetMeta,
+  listServerAssets,
+  uploadAssetToServer,
+} from './assetServerSync';
+import { isServerStorageReady } from './serverStorageState';
+
 export const ASSET_DB_NAME = 'faceless_studio_assets_v1';
 export const ASSET_STORE_NAME = 'assets';
 export const ASSET_DB_VERSION = 1;
@@ -144,6 +153,30 @@ function generateAssetId(): string {
   return `asset_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/**
+ * Cermin ke server (best effort, tidak menghalangi alur lokal). Unggahan
+ * yang gagal disusul otomatis oleh migrasi aset saat aplikasi dibuka lagi.
+ */
+function mirrorUploadToServer(record: StoredMediaAsset): void {
+  if (!isServerStorageReady()) return;
+  void uploadAssetToServer(record).catch(() => {});
+}
+
+async function cacheAssetLocally(record: StoredMediaAsset, customIdb?: IDBFactory): Promise<void> {
+  const db = await openAssetDatabase(customIdb);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(ASSET_STORE_NAME, 'readwrite');
+      tx.objectStore(ASSET_STORE_NAME).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Gagal menyimpan cache aset.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Transaksi cache aset dibatalkan.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 export interface SaveAssetInput {
   projectId: string;
   clipId?: string;
@@ -195,6 +228,7 @@ export async function saveAsset(
       tx.onerror = () => reject(tx.error ?? new Error('Gagal menyimpan aset ke IndexedDB.'));
       tx.onabort = () => reject(tx.error ?? new Error('Transaksi IndexedDB dibatalkan.'));
     });
+    mirrorUploadToServer(record);
     return record;
   } catch (err) {
     if (err && typeof err === 'object' && (err as { name?: string }).name === 'QuotaExceededError') {
@@ -209,6 +243,24 @@ export async function saveAsset(
 }
 
 export async function getAsset(
+  assetId: string,
+  customIdb?: IDBFactory
+): Promise<StoredMediaAsset | null> {
+  const local = await getLocalAsset(assetId, customIdb);
+  if (local || !assetId.trim() || !isServerStorageReady()) return local;
+  // Tidak ada di cache browser ini (mis. alamat tunnel/perangkat baru): ambil dari server.
+  try {
+    const meta = await fetchServerAssetMeta(assetId);
+    if (!meta) return null;
+    const fetched = await downloadServerAsset(meta);
+    await cacheAssetLocally(fetched, customIdb).catch(() => {});
+    return fetched;
+  } catch {
+    return null;
+  }
+}
+
+async function getLocalAsset(
   assetId: string,
   customIdb?: IDBFactory
 ): Promise<StoredMediaAsset | null> {
@@ -228,6 +280,33 @@ export async function getAsset(
 }
 
 export async function listAssetsForProject(
+  projectId: string,
+  customIdb?: IDBFactory
+): Promise<StoredMediaAsset[]> {
+  const local = await listLocalAssetsForProject(projectId, customIdb);
+  if (!projectId.trim() || !isServerStorageReady()) return local;
+  try {
+    const have = new Set(local.map((a) => a.id));
+    const missing = (await listServerAssets(projectId)).filter((m) => !have.has(m.id));
+    if (missing.length === 0) return local;
+    const merged = [...local];
+    for (const meta of missing) {
+      try {
+        const fetched = await downloadServerAsset(meta);
+        await cacheAssetLocally(fetched, customIdb).catch(() => {});
+        merged.push(fetched);
+      } catch {
+        /* satu aset gagal diunduh tidak menggagalkan daftar */
+      }
+    }
+    merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return merged;
+  } catch {
+    return local;
+  }
+}
+
+async function listLocalAssetsForProject(
   projectId: string,
   customIdb?: IDBFactory
 ): Promise<StoredMediaAsset[]> {
@@ -253,6 +332,11 @@ export async function listAssetsForProject(
 
 export async function deleteAsset(assetId: string, customIdb?: IDBFactory): Promise<void> {
   if (!assetId.trim()) return;
+  await deleteLocalAsset(assetId, customIdb);
+  if (isServerStorageReady()) await deleteServerAsset(assetId).catch(() => {});
+}
+
+async function deleteLocalAsset(assetId: string, customIdb?: IDBFactory): Promise<void> {
   const db = await openAssetDatabase(customIdb);
   try {
     await new Promise<void>((resolve, reject) => {
@@ -268,7 +352,11 @@ export async function deleteAsset(assetId: string, customIdb?: IDBFactory): Prom
 }
 
 export async function clearProjectAssets(projectId: string, customIdb?: IDBFactory): Promise<void> {
-  const existing = await listAssetsForProject(projectId, customIdb);
+  const existing = await listLocalAssetsForProject(projectId, customIdb);
+  if (isServerStorageReady()) {
+    const onServer = await listServerAssets(projectId).catch(() => []);
+    await Promise.all(onServer.map((m) => deleteServerAsset(m.id).catch(() => {})));
+  }
   if (existing.length === 0) return;
   const db = await openAssetDatabase(customIdb);
   try {
@@ -287,6 +375,16 @@ export async function clearProjectAssets(projectId: string, customIdb?: IDBFacto
 }
 
 export async function clearAllAssets(customIdb?: IDBFactory): Promise<void> {
+  await clearAllLocalAssets(customIdb);
+  if (!isServerStorageReady()) return;
+  // Salinan di server ikut dihapus; kegagalan dilaporkan, bukan ditelan.
+  const onServer = await listServerAssets();
+  const results = await Promise.allSettled(onServer.map((m) => deleteServerAsset(m.id)));
+  const failed = results.filter((r) => r.status === 'rejected').length;
+  if (failed > 0) throw new Error(`${failed} aset gagal dihapus dari server`);
+}
+
+async function clearAllLocalAssets(customIdb?: IDBFactory): Promise<void> {
   const db = await openAssetDatabase(customIdb);
   try {
     await new Promise<void>((resolve, reject) => {

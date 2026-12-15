@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { ensureDailyBackup } from './server/dataStore';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -211,6 +212,21 @@ if (isMainModule) {
           `Faceless Studio server (${env.isProd ? 'produksi' : 'pengembangan'}) berjalan di http://${env.host}:${env.port}`
         );
       });
+      // Backup otomatis data persisten (tanpa kunci API): saat start lalu
+      // tiap 6 jam, dibuat bila backup terakhir lebih dari 24 jam.
+      const autoBackup = () => {
+        try {
+          const made = ensureDailyBackup();
+          if (made) console.info(`Backup data otomatis dibuat: ${made.id}`);
+        } catch (err) {
+          console.error(
+            `Backup data otomatis gagal: ${err instanceof Error ? err.message : 'galat tidak dikenal'}`
+          );
+        }
+      };
+      autoBackup();
+      setInterval(autoBackup, 6 * 60 * 60 * 1000).unref();
+
       // Analisis video YouTube: 240 dtk + retry timeout 120 dtk + jeda.
       // Batas bawaan Node (300 dtk) akan memotongnya di tengah jalan.
       server.requestTimeout = 660_000;
