@@ -5,6 +5,7 @@ import type {
   ScriptwriterOutput,
   VisualOutput,
 } from './agentSchemas';
+import { DREAMINA_UNLIMITED_PROMO, isDreaminaPromoActive } from './dreaminaConfig';
 import {
   buildDreaminaPackageEntries,
   createStoredZip,
@@ -120,6 +121,7 @@ test('paket Dreamina berisi langkah, naskah, prompt, packaging, dan gambar kunci
     script,
     visual,
     packaging,
+    now: new Date('2026-12-15T00:00:00Z'),
     keyframes: [
       { shotNo: 1, filename: 'adegan-01.png', bytes: new Uint8Array([1, 2, 3]) },
     ],
@@ -178,4 +180,116 @@ test('download paket Dreamina disabled dengan alasan bila naskah/rencana belum a
     () => buildDreaminaPackageEntries({ script }),
     /rencana adegan/
   );
+});
+
+
+function multiScript(narrations: string[]): ScriptwriterOutput {
+  return {
+    ...script,
+    script: narrations.map((narration, i) => ({
+      section: `Bagian ${i + 1}`,
+      durationSec: 5,
+      narration,
+      onScreenText: `Teks ${i + 1}`,
+      dialogue: [],
+    })),
+  } as ScriptwriterOutput;
+}
+
+function multiShotVisual(count: number): VisualOutput {
+  const baseShot = (visual.productionPlan as { shots: Array<Record<string, unknown>> }).shots[0];
+  return {
+    ...visual,
+    productionPlan: {
+      ...visual.productionPlan,
+      shots: Array.from({ length: count }, (_, i) => ({
+        ...baseShot,
+        shotNo: i + 1,
+        dialogue: [],
+      })),
+    },
+  } as unknown as VisualOutput;
+}
+
+function scriptFileOf(input: Parameters<typeof buildDreaminaPackageEntries>[0]): string {
+  const entry = buildDreaminaPackageEntries(input).find((e) => e.name === '01-naskah-final.md')!;
+  return new TextDecoder().decode(entry.bytes);
+}
+
+const countOf = (text: string, needle: string) => text.split(needle).length - 1;
+
+test('pemetaan adegan: 3 bagian naskah + 5 shot, tiap narasi muncul tepat sekali (tidak diulang)', () => {
+  const text = scriptFileOf({
+    script: multiScript(['NARASI-SATU', 'NARASI-DUA', 'NARASI-TIGA']),
+    visual: multiShotVisual(5),
+    now: new Date('2026-12-15T00:00:00Z'),
+  });
+  for (const n of ['NARASI-SATU', 'NARASI-DUA', 'NARASI-TIGA']) {
+    assert.equal(countOf(text, n), 1, `${n} harus muncul tepat sekali`);
+  }
+});
+
+test('pemetaan adegan: 3 bagian naskah + 2 shot, tidak ada bagian yang hilang', () => {
+  const text = scriptFileOf({
+    script: multiScript(['NARASI-SATU', 'NARASI-DUA', 'NARASI-TIGA']),
+    visual: multiShotVisual(2),
+    now: new Date('2026-12-15T00:00:00Z'),
+  });
+  for (const n of ['NARASI-SATU', 'NARASI-DUA', 'NARASI-TIGA']) {
+    assert.equal(countOf(text, n), 1, `${n} harus muncul tepat sekali`);
+  }
+});
+
+test('pemetaan adegan: jumlah bagian sama dengan jumlah shot tetap satu-satu', () => {
+  const text = scriptFileOf({
+    script: multiScript(['NARASI-SATU', 'NARASI-DUA']),
+    visual: multiShotVisual(2),
+    now: new Date('2026-12-15T00:00:00Z'),
+  });
+  assert.ok(text.indexOf('NARASI-SATU') < text.indexOf('NARASI-DUA'));
+  assert.equal(countOf(text, 'NARASI-SATU'), 1);
+  assert.equal(countOf(text, 'NARASI-DUA'), 1);
+});
+
+test('gerbang Kepatuhan: download diblokir bila verdict bukan pass', () => {
+  const base = { script, visual };
+  for (const verdict of ['reject', 'revise'] as const) {
+    const r = dreaminaPackageReadiness({ ...base, compliance: { verdict } });
+    assert.equal(r.ready, false, verdict);
+    assert.match(r.reason, /Kepatuhan/);
+    assert.throws(
+      () => buildDreaminaPackageEntries({ ...base, compliance: { verdict } }),
+      /Kepatuhan/
+    );
+  }
+  const none = dreaminaPackageReadiness({ ...base, compliance: { verdict: null } });
+  assert.equal(none.ready, false);
+  assert.match(none.reason, /Kepatuhan/);
+  const skipped = dreaminaPackageReadiness({ ...base, compliance: { verdict: 'pass', skipped: true } });
+  assert.equal(skipped.ready, false);
+  assert.equal(dreaminaPackageReadiness({ ...base, compliance: { verdict: 'pass' } }).ready, true);
+});
+
+test('teks promo berasal dari konfigurasi dan tidak diklaim setelah kedaluwarsa', () => {
+  assert.ok(DREAMINA_UNLIMITED_PROMO);
+  assert.equal(isDreaminaPromoActive(DREAMINA_UNLIMITED_PROMO, new Date('2026-12-15T00:00:00Z')), true);
+  assert.equal(isDreaminaPromoActive(DREAMINA_UNLIMITED_PROMO, new Date('2026-12-21T00:00:00Z')), false);
+  assert.equal(isDreaminaPromoActive(null, new Date('2026-12-15T00:00:00Z')), false);
+
+  const expired = buildDreaminaPackageEntries({ script, visual, now: new Date('2026-12-21T00:00:00Z') })
+    .slice(0, 4)
+    .map((e) => new TextDecoder().decode(e.bytes))
+    .join('\n');
+  assert.doesNotMatch(expired, /20 Desember 2026/);
+  assert.doesNotMatch(expired, /biaya tampil \*\*0 kredit\*\*/);
+  assert.doesNotMatch(expired, /biaya 0 kredit/);
+  assert.match(expired, /cek ulang/i);
+
+  const custom = buildDreaminaPackageEntries({
+    script,
+    visual,
+    promo: { endsAtIso: '2027-01-31T16:59:00Z', endsAtLabel: '31 Januari 2027 pukul 23:59 WIB' },
+    now: new Date('2027-01-01T00:00:00Z'),
+  })[0];
+  assert.match(new TextDecoder().decode(custom.bytes), /31 Januari 2027 pukul 23:59 WIB/);
 });

@@ -3,6 +3,11 @@ import type {
   ScriptwriterOutput,
   VisualOutput,
 } from './agentSchemas';
+import {
+  DREAMINA_UNLIMITED_PROMO,
+  isDreaminaPromoActive,
+  type DreaminaPromo,
+} from './dreaminaConfig';
 
 export interface DreaminaKeyframeFile {
   shotNo: number;
@@ -16,6 +21,19 @@ export interface DreaminaPackageInput {
   visual?: VisualOutput | null;
   packaging?: PackagingOutput | null;
   keyframes?: readonly DreaminaKeyframeFile[];
+  /**
+   * Hasil Kepatuhan run ini. Bila diberikan, paket hanya boleh dibuat saat
+   * verdict 'pass' dan langkah Kepatuhan tidak dilewati. Bila tidak diberikan
+   * (pemanggil lama), gerbang ini tidak diperiksa; UI selalu memberikannya.
+   */
+  compliance?: {
+    verdict: 'pass' | 'revise' | 'reject' | null | undefined;
+    skipped?: boolean;
+  } | null;
+  /** Promo Dreamina; default dari `dreaminaConfig`. `null` = tanpa promo. */
+  promo?: DreaminaPromo | null;
+  /** Waktu acuan cek kedaluwarsa promo (default: sekarang). */
+  now?: Date;
 }
 
 export interface DreaminaPackageEntry {
@@ -47,6 +65,25 @@ export function dreaminaPackageReadiness(input: DreaminaPackageInput): {
       reason: 'Belum ada rencana adegan. Jalankan pipeline sampai Sutradara selesai dulu.',
     };
   }
+  if (input.compliance !== undefined) {
+    const c = input.compliance;
+    if (!c || c.skipped || !c.verdict) {
+      return {
+        ready: false,
+        reason:
+          'Kepatuhan belum selesai atau dilewati. Jalankan langkah Kepatuhan sampai lulus (pass) dulu.',
+      };
+    }
+    if (c.verdict !== 'pass') {
+      return {
+        ready: false,
+        reason:
+          c.verdict === 'reject'
+            ? 'Kepatuhan menolak paket ini. Perbaiki isu yang ditandai, lalu jalankan ulang Kepatuhan sampai lulus.'
+            : 'Kepatuhan meminta revisi. Selesaikan revisi, lalu jalankan ulang Kepatuhan sampai lulus.',
+      };
+    }
+  }
   return { ready: true, reason: 'Naskah dan rencana adegan sudah siap diunduh.' };
 }
 
@@ -69,8 +106,21 @@ function scenes(input: DreaminaPackageInput): PackageScene[] {
   const plan = input.visual?.productionPlan;
   if (plan?.shots.length) {
     const actorName = new Map(plan.actors.map((a) => [a.id, a.characterName]));
+    // Tiap bagian naskah dipasang ke TEPAT satu shot (shot ke-floor(s*M/N)):
+    // tidak ada narasi yang diulang saat shot > bagian, dan tidak ada bagian
+    // yang hilang saat shot < bagian (beberapa bagian digabung di satu shot).
+    const shotCount = plan.shots.length;
+    const sectionCount = script.script.length;
+    const sectionsByShot: Array<typeof script.script> = plan.shots.map(() => []);
+    script.script.forEach((section, s) => {
+      sectionsByShot[Math.floor((s * shotCount) / sectionCount)].push(section);
+    });
     return plan.shots.map((shot, index) => {
-      const section = script.script[Math.min(index, script.script.length - 1)];
+      const sections = sectionsByShot[index];
+      const section = {
+        narration: sections.map((x) => x.narration).filter(Boolean).join(' '),
+        onScreenText: sections.map((x) => x.onScreenText).filter(Boolean).join(' / '),
+      };
       return {
         no: shot.shotNo,
         durationSec: shot.durationSec,
@@ -126,7 +176,11 @@ function seedancePrompt(scene: PackageScene): string {
   return [
     scene.videoPrompt,
     `Format vertikal 9:16, durasi ${scene.durationSec} detik.`,
-    dialogue ? `Dialog yang diucapkan: ${dialogue}` : `Narasi: ${scene.narration}`,
+    dialogue
+      ? `Dialog yang diucapkan: ${dialogue}`
+      : scene.narration
+        ? `Narasi: ${scene.narration}`
+        : '',
     'Jaga wajah/subjek, kostum, cahaya, dan komposisi tetap seperti gambar kunci.',
     'Larangan: wajah berubah, tangan cacat, jari tambahan, teks acak, watermark, gerakan patah-patah.',
   ]
@@ -152,6 +206,8 @@ export function buildDreaminaPackageEntries(
   const keyframeByShot = new Map(
     (input.keyframes ?? []).map((file) => [file.shotNo, file])
   );
+  const promo = input.promo === undefined ? DREAMINA_UNLIMITED_PROMO : input.promo;
+  const promoActive = isDreaminaPromoActive(promo, input.now);
   const totalDuration = packageScenes.reduce(
     (sum, scene) => sum + scene.durationSec,
     0
@@ -169,11 +225,20 @@ export function buildDreaminaPackageEntries(
     '',
     '1. Buka website Dreamina dan masuk Video AI / Canvas.',
     '2. Pilih model **Seedance 2.0 Fast**, resolusi **720p**, rasio **9:16**.',
-    '3. Nyalakan sakelar **Tanpa batas** sebelum generate. Pastikan biaya tampil **0 kredit**.',
-    '4. Promo unlimited akun ini berlaku sampai **20 Desember 2026 pukul 00:59 WIB**.',
+    ...(promoActive && promo
+      ? [
+          '3. Nyalakan sakelar **Tanpa batas** sebelum generate. Pastikan biaya tampil **0 kredit**.',
+          `4. Promo unlimited akun ini berlaku sampai **${promo.endsAtLabel}**.`,
+        ]
+      : [
+          '3. Sebelum generate, cek ulang di website Dreamina apakah sakelar **Tanpa batas** / promo masih tersedia dan berapa biaya yang tampil.',
+          '4. Bila biaya bukan 0 kredit, putuskan sendiri apakah mau lanjut; paket ini tidak menjanjikan generate gratis.',
+        ]),
     '5. Untuk tiap adegan: unggah gambar kunci dari folder `gambar-kunci/` bila ada, lalu tempel Prompt Video Seedance adegan itu dari `02-prompt-per-adegan.md`.',
     '6. Atur durasi sesuai adegan, generate satu per satu, lalu unduh hasilnya sebagai bahan edit.',
-    '7. Jangan generate lewat CLI untuk alur ini; unlimited hanya di website.',
+    ...(promoActive
+      ? ['7. Jangan generate lewat CLI untuk alur ini; unlimited hanya di website.']
+      : ['7. Generate manual lewat website Dreamina sesuai pengaturan di atas.']),
     '',
     '## Isi paket',
     '',
@@ -241,7 +306,9 @@ export function buildDreaminaPackageEntries(
   const prompts = [
     '# Prompt Per Adegan — Siap Tempel Dreamina',
     '',
-    'Pengaturan semua adegan: **Seedance 2.0 Fast · 720p · 9:16 · sakelar Tanpa batas NYALA · biaya 0 kredit**.',
+    promoActive
+      ? 'Pengaturan semua adegan: **Seedance 2.0 Fast · 720p · 9:16 · sakelar Tanpa batas NYALA · biaya 0 kredit**.'
+      : 'Pengaturan semua adegan: **Seedance 2.0 Fast · 720p · 9:16**. Cek ulang biaya/promo di website Dreamina sebelum generate.',
     '',
     ...packageScenes.flatMap((scene) => {
       const file = keyframeByShot.get(scene.no);

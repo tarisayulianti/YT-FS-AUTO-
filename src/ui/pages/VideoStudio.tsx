@@ -93,6 +93,10 @@ import {
   dreaminaPackageFilename,
   dreaminaPackageReadiness,
 } from '../../../shared/dreaminaPackage';
+import {
+  DREAMINA_UNLIMITED_PROMO,
+  isDreaminaPromoActive,
+} from '../../../shared/dreaminaConfig';
 import { loadTimelineState } from '../../state/timelineEngine';
 import {
   ActiveChannelSummary,
@@ -845,11 +849,20 @@ export const VideoStudio: React.FC = () => {
       .filter((a) => selectedActorIds.includes(a.id))
       .map((a) => a.characterName);
   })();
+  // Gerbang Kepatuhan: hanya verdict 'pass' dari langkah Kepatuhan yang SELESAI
+  // (bukan sisa putaran lama setelah langkah di-reset) yang membuka unduhan.
+  const dreaminaCompliance = {
+    verdict:
+      activeRun?.steps.compliance.status === 'done' ? latestVerdict?.verdict ?? null : null,
+    skipped: activeRun?.steps.compliance.status === 'skipped',
+  };
+  const dreaminaPromoActive = isDreaminaPromoActive(DREAMINA_UNLIMITED_PROMO);
   const dreaminaReadiness = dreaminaPackageReadiness({
     title: episodeTitle,
     script: studioScript,
     visual: studioVisual,
     packaging: studioPackaging,
+    compliance: dreaminaCompliance,
   });
   const handleDownloadDreaminaPackage = async () => {
     if (!dreaminaReadiness.ready || dreaminaDownloadBusy) return;
@@ -881,6 +894,7 @@ export const VideoStudio: React.FC = () => {
         visual: studioVisual,
         packaging: studioPackaging,
         keyframes,
+        compliance: dreaminaCompliance,
       });
       const zip = createStoredZip(entries);
       const blob = new Blob([zip.buffer as ArrayBuffer], {
@@ -890,8 +904,11 @@ export const VideoStudio: React.FC = () => {
       const anchor = document.createElement('a');
       anchor.href = url;
       anchor.download = dreaminaPackageFilename(episodeTitle);
+      document.body.appendChild(anchor);
       anchor.click();
-      URL.revokeObjectURL(url);
+      anchor.remove();
+      // Jangan dicabut seketika: sebagian browser membatalkan unduhan yang belum dimulai.
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
       setDreaminaDownloadMsg(
         `Paket Dreamina diunduh: naskah, prompt per adegan, packaging, dan ${keyframes.length} gambar kunci.`
       );
@@ -1824,8 +1841,11 @@ export const VideoStudio: React.FC = () => {
               <p className="mt-1 text-xs leading-relaxed text-slate-300">
                 App berhenti di naskah + gambar kunci. Unduh paket ZIP berisi naskah final,
                 prompt Seedance per adegan, packaging, dan gambar kunci yang sudah ada.
-                Generate videonya manual di website Dreamina: Seedance 2.0 Fast 720p,
-                sakelar Tanpa batas nyala, sampai 20 Desember 2026.
+                Generate videonya manual di website Dreamina: Seedance 2.0 Fast 720p.{' '}
+                {dreaminaPromoActive && DREAMINA_UNLIMITED_PROMO
+                  ? `Promo Tanpa batas tercatat sampai ${DREAMINA_UNLIMITED_PROMO.endsAtLabel}; cek ulang biayanya di website sebelum generate.`
+                  : 'Cek ulang biaya/promo di website Dreamina sebelum generate.'}
+                {' '}Paket hanya bisa diunduh setelah Kepatuhan lulus.
               </p>
               <button
                 type="button"
