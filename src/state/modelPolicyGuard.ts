@@ -5,6 +5,7 @@ import type {
 import { validateAgentConfigAgainstPolicy } from '../../shared/modelPolicy';
 import type { AgentId, AgentModelConfig, ProviderId } from '../../shared/schemas';
 import { label } from '../config/labels';
+import { apiAuthHeaders } from '../api/authToken';
 
 export const PROVIDER_STATUS_STALE_MS = 60_000;
 
@@ -100,7 +101,10 @@ export async function ensureProviderStatus(
 
   const execute = async (): Promise<ProvidersStatusResponse | null> => {
     try {
-      const response = await fetch('/api/providers/status', { method: 'GET' });
+      const response = await fetch('/api/providers/status', {
+        method: 'GET',
+        headers: apiAuthHeaders(),
+      });
       if (!response || !response.ok) return cachedStatus;
       const body = (await response.json()) as Partial<ProvidersStatusResponse> | null;
       if (body && Array.isArray(body.providers)) {

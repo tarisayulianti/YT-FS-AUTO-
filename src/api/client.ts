@@ -30,6 +30,7 @@ import type {
   TtsGenerateResponse,
 } from '../../shared/api';
 import { ProfilesResponseSchema } from '../../shared/api';
+import { apiAuthHeaders, clearApiToken, promptForApiToken, setApiToken } from './authToken';
 import {
   recordClientCatalogFreeModels,
   refreshProviderStatusAfterAllowlistError,
@@ -55,10 +56,12 @@ async function requestJson<T>(
     signal?: AbortSignal;
     keepalive?: boolean;
     extraHeaders?: Record<string, string>;
-  }
+  },
+  tokenRetried = false
 ): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
+    ...apiAuthHeaders(),
     ...(options.extraHeaders ?? {}),
   };
   if (options.body !== undefined) {
@@ -99,6 +102,18 @@ async function requestJson<T>(
   }
 
   if (!response.ok) {
+    // Server dilindungi token: minta sekali, simpan, ulangi. Token salah dibuang.
+    if (response.status === 401) {
+      if (!tokenRetried) {
+        const token = promptForApiToken();
+        if (token) {
+          setApiToken(token);
+          return requestJson<T>(path, options, true);
+        }
+      } else {
+        clearApiToken();
+      }
+    }
     const errPayload = parsedBody as Partial<ApiErrorBody> | null;
     const code: ApiErrorCode =
       errPayload?.error?.code ??
@@ -310,7 +325,7 @@ export async function analyzeStyle(
       // Batal eksplisit: batalkan job server juga (best-effort).
       void fetch(`/api/style/analyze/jobs/${encodeURIComponent(jobId)}`, {
         method: 'DELETE',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        headers: { 'X-Requested-With': 'XMLHttpRequest', ...apiAuthHeaders() },
         credentials: 'same-origin',
       }).catch(() => undefined);
     }

@@ -7,6 +7,7 @@ import type { ApiErrorBody } from './shared/api';
 import { getEnv, isLoopbackHost } from './server/config';
 import { sanitizeErrorMessage } from './server/providers/types';
 import { registerRoutes } from './server/routes';
+import { networkExposureProblem } from './server/accessControl';
 import { compressionMiddleware } from './server/compression';
 
 export class MissingDistError extends Error {
@@ -189,6 +190,19 @@ if (isMainModule) {
   });
 
   const env = getEnv();
+
+  const exposureProblem = networkExposureProblem(env);
+  if (exposureProblem) {
+    console.error(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: 'error',
+        scope: 'network_exposure',
+        message: exposureProblem,
+      })
+    );
+    process.exit(1);
+  }
 
   createApp()
     .then((app) => {

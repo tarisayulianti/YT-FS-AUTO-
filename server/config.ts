@@ -41,6 +41,14 @@ export interface ServerEnv {
   openrouterModelAllowlist: string[];
   nousModelAllowlist: string[];
   autoFreeFallback: boolean;
+  /** Token akses API (env API_ACCESS_TOKEN). Kosong = mode lokal tanpa token. */
+  apiAccessToken: string;
+  /** Host tambahan yang diizinkan pada mode lokal tanpa token (ALLOWED_HOSTS, CSV). */
+  allowedHosts: string[];
+  /** Origin tambahan yang diizinkan pada mode tanpa token (ALLOWED_ORIGINS, CSV). */
+  allowedOrigins: string[];
+  /** Opt-out eksplisit: jalankan di jaringan tanpa token (hanya di balik gateway tepercaya). */
+  allowUnauthenticatedNetwork: boolean;
 }
 
 export const PROVIDER_ALLOWLIST: readonly ProviderId[] = ['gemini', 'claude-login', 'mock', 'custom']; // OpenRouter & Nous dihapus 14 Des 2026
@@ -390,6 +398,13 @@ export function getEnv(): ServerEnv {
     openrouterModelAllowlist,
     nousModelAllowlist,
     autoFreeFallback: (process.env.AUTO_FREE_FALLBACK ?? '').trim().toLowerCase() !== 'false',
+    apiAccessToken: (process.env.API_ACCESS_TOKEN ?? '').trim(),
+    allowedHosts: parseCsvEnv(process.env.ALLOWED_HOSTS).map((h) => h.toLowerCase()),
+    allowedOrigins: parseCsvEnv(process.env.ALLOWED_ORIGINS).map((o) =>
+      o.toLowerCase().replace(/\/+$/, '')
+    ),
+    allowUnauthenticatedNetwork:
+      (process.env.ALLOW_UNAUTHENTICATED_NETWORK ?? '').trim().toLowerCase() === 'true',
   };
 }
 

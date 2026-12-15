@@ -49,6 +49,7 @@ import {
 import { callElevenLabsAudioWithFallback, callElevenLabsDialogue, callElevenLabsMusic, callElevenLabsSoundEffect, callElevenLabsTts, getElevenLabsStatus, testElevenLabsConnection } from './providers/elevenlabs';
 import { getProvider, listStatus } from './providers/registry';
 import { ProviderCallError, sanitizeErrorMessage } from './providers/types';
+import { apiAccessGuard } from './accessControl';
 import {
   cancelStyleAnalyzeJob,
   getStyleAnalyzeJob,
@@ -159,6 +160,9 @@ export function registerRoutes(app: Express): void {
 
   // Urutan pemrosesan: Rate Limit -> Health -> Validasi -> Eksekusi
   api.use(rateLimiter);
+
+  // Autentikasi token / cek Host & Origin (healthz dikecualikan di dalamnya).
+  api.use(apiAccessGuard);
 
   api.get('/healthz', (_req: Request, res: Response) => {
     res.json({ ok: true });
