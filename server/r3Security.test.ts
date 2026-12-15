@@ -39,12 +39,14 @@ async function withMockedFetch<T>(
 
 test('R3-01: public/assets/aistudio telah dipindahkan keluar dari public dan dist tidak memuat aistudio', () => {
   const publicAistudioDir = path.resolve('public/assets/aistudio');
-  const docsAttachmentsDir = path.resolve('docs/attachments');
   const distAistudioDir = path.resolve('dist/assets/aistudio');
   const dockerignoreText = fs.readFileSync(path.resolve('.dockerignore'), 'utf-8');
 
   assert.equal(fs.existsSync(publicAistudioDir), false, 'public/assets/aistudio tidak boleh ada');
-  assert.equal(fs.existsSync(docsAttachmentsDir), true, 'docs/attachments harus ada');
+  // docs/attachments dan docs/spec bersifat lokal (di-ignore git), jadi tidak boleh diwajibkan ada di clone baru/CI.
+  const gitignoreText = fs.readFileSync(path.resolve('.gitignore'), 'utf-8');
+  assert.ok(gitignoreText.includes('docs/attachments/'), '.gitignore harus memuat docs/attachments/');
+  assert.ok(gitignoreText.includes('docs/spec/'), '.gitignore harus memuat docs/spec/');
   assert.equal(fs.existsSync(distAistudioDir), false, 'dist/assets/aistudio tidak boleh ada');
   assert.ok(dockerignoreText.includes('docs/'), '.dockerignore harus memuat docs/');
   assert.ok(

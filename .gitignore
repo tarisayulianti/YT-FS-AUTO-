@@ -9,3 +9,4 @@ coverage/
 bun.lock
 yarn.lock
 docs/attachments/
+docs/spec/
