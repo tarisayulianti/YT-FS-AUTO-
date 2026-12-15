@@ -1,8 +1,14 @@
 import { z } from 'zod';
-import type { PackagingOutput, ScriptwriterOutput } from './agentSchemas';
+import {
+  AI_DISCLOSURE_PLANNED_TEXT,
+  type PackagingOutput,
+  type ScriptwriterOutput,
+} from './agentSchemas';
 import { PLATFORMS } from './constants';
 import { hasMockTtsInEdl, type EdlProject } from './edl';
-import type { Platform } from './schemas';
+import { hasValidMusicLicenseProof } from './renderQc';
+import type { Platform, VoiceSource } from './schemas';
+import { voiceSourceLabel } from './voiceSource';
 
 const PlatformSchema = z.enum(PLATFORMS);
 
@@ -26,6 +32,13 @@ export const UploadMetadataSchema = z.object({
   copyPasteBlock: z.string().trim().min(1).max(8000),
   usedTtsSentenceTimestamps: z.boolean(),
   hasMockTtsAudio: z.boolean().optional(),
+  /**
+   * Sumber suara narasi episode ini ('video' | 'elevenlabs'); tidak ada =
+   * belum diketahui/dipilih — jangan ditebak di export.
+   */
+  voiceSource: z.enum(['video', 'elevenlabs']).optional(),
+  aiDisclosure: z.string().trim().min(1).max(500),
+  musicCredits: z.array(z.string().trim().min(1).max(500)).max(20),
 });
 export type UploadMetadata = z.infer<typeof UploadMetadataSchema>;
 
@@ -102,6 +115,11 @@ export interface GenerateUploadMetadataParams {
   script?: ScriptwriterOutput | null;
   packaging?: PackagingOutput | null;
   summaryNote?: string;
+  /**
+   * Sumber suara episode ini; bila tidak diisi, diambil dari edl.voiceSource
+   * (bila ada). Tidak ada = label suara tidak ditulis (jujur, bukan ditebak).
+   */
+  voiceSource?: VoiceSource;
 }
 
 /**
@@ -149,10 +167,41 @@ export function generateUploadMetadata(
     : '';
 
   const hashtagBlock = hashtags.length > 0 ? `\n\n${hashtags.join(' ')}` : '';
-  const description = `${captionIntro}${ctaLine}${chaptersBlock}${hashtagBlock}`.trim();
+  const aiDisclosure = AI_DISCLOSURE_PLANNED_TEXT;
+  const musicCredits = Array.from(
+    new Set(
+      (params.edl?.clips ?? [])
+        .filter((clip) => clip.track === 'music')
+        .map((clip) => clip.assetSource?.trim() ?? '')
+        // Hanya sumber yang tercatat sah (CC-BY, atau ElevenLabs hasil
+        // generate dengan ID+tanggal) yang diklaim sebagai kredit; prompt
+        // rencana produksi saja tidak diklaim.
+        .filter(
+          (source) =>
+            /cc-by/i.test(source) ||
+            (/elevenlabs/i.test(source) && hasValidMusicLicenseProof(source))
+        )
+        .map((source) => {
+          const credit = source.match(/credit(?: cc-by)?:\s*([^|]+)/i)?.[1]?.trim();
+          if (/elevenlabs/i.test(source)) {
+            return credit && /elevenlabs/i.test(credit)
+              ? `Musik ElevenLabs: ${credit}`
+              : 'Musik ElevenLabs: Musik dibuat dengan ElevenLabs';
+          }
+          return credit ? `Musik CC-BY: ${credit}` : `Musik: ${source}`;
+        })
+    )
+  ).slice(0, 20);
+  const disclosureBlock = `\n\n${aiDisclosure}${musicCredits.length ? `\n${musicCredits.join('\n')}` : ''}`;
+  const description = `${captionIntro}${ctaLine}${chaptersBlock}${disclosureBlock}${hashtagBlock}`.trim();
   const tagsText = tags.join(', ');
 
   const hasMockTtsAudio = params.edl ? hasMockTtsInEdl(params.edl) : false;
+
+  const voiceSource = params.voiceSource ?? params.edl?.voiceSource;
+  const voiceSourceLine = voiceSource
+    ? `SUARA:\n${voiceSourceLabel(voiceSource)}`
+    : null;
 
   const copyPasteBlock = [
     ...(hasMockTtsAudio
@@ -160,6 +209,7 @@ export function generateUploadMetadata(
           'CATATAN AUDIO:\n[SIMULASI MOCK] Audio narasi menggunakan placeholder sunyi mock — bukan suara narasi asli.',
         ]
       : []),
+    ...(voiceSourceLine ? [voiceSourceLine] : []),
     `JUDUL:\n${cleanTitle}`,
     `DESKRIPSI:\n${description}`,
     `TAG:\n${tagsText || '-'}`,
@@ -179,5 +229,8 @@ export function generateUploadMetadata(
     copyPasteBlock,
     usedTtsSentenceTimestamps,
     hasMockTtsAudio,
+    ...(voiceSource ? { voiceSource } : {}),
+    aiDisclosure,
+    musicCredits,
   });
 }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
 import { resetAuthStateForTests } from './auth';
-import { callElevenLabsTts } from './providers/elevenlabs';
+import { callElevenLabsDialogue, callElevenLabsMusic, callElevenLabsSoundEffect, callElevenLabsTts } from './providers/elevenlabs';
 import { callOpenRouterTts, wrapPcm16AsWav } from './providers/openrouter';
 import { registerRoutes } from './routes';
 
@@ -242,7 +242,7 @@ test('POST /api/tts/generate terbuka langsung tanpa AccessGate, memvalidasi prov
   resetAuthStateForTests();
 });
 
-test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidasi allowlist model_id & voice ID, dan meneruskan error upstream', async () => {
+test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidasi format model_id (tanpa allowlist hardcode) & voice ID, dan meneruskan error upstream', async () => {
   // 1. Key belum ada -> error jelas
   await withEnv({ ELEVENLABS_API_KEY: undefined }, async () => {
     await assert.rejects(
@@ -250,7 +250,7 @@ test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidas
         callElevenLabsTts({
           text: 'Tes tanpa key',
           voice: 'zvwdXkM826FoslKWg6qW',
-          model: 'eleven_multilingual_v2',
+          model: 'eleven_v4',
         }),
       /ELEVENLABS_API_KEY belum terkonfigurasi di environment server/
     );
@@ -263,20 +263,30 @@ test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidas
         callElevenLabsTts({
           text: 'Tes tanpa voice',
           voice: '   ',
-          model: 'eleven_multilingual_v2',
+          model: 'eleven_v4',
         }),
       /Voice ID ElevenLabs tidak boleh kosong/
     );
 
-    // 3. Model di luar allowlist -> ditolak dengan error jelas
+    // 3. Model kosong / format tidak valid -> ditolak jujur; model kustom berformat
+    // valid diterima (tidak ada allowlist hardcode server).
+    await assert.rejects(
+      () =>
+        callElevenLabsTts({
+          text: 'Tes model kosong',
+          voice: 'zvwdXkM826FoslKWg6qW',
+          model: '',
+        }),
+      /belum diatur di Pengaturan Model/
+    );
     await assert.rejects(
       () =>
         callElevenLabsTts({
           text: 'Tes model ilegal',
           voice: 'zvwdXkM826FoslKWg6qW',
-          model: 'model_tidak_sah_xyz',
+          model: 'model tidak sah!',
         }),
-      /tidak didukung/
+      /tidak valid/
     );
 
     // 4. Sukses memanggil api.elevenlabs.io dengan header & body yang benar
@@ -299,6 +309,7 @@ test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidas
       {
         text: 'Halo penonton Shorts Indonesia',
         voice: 'zvwdXkM826FoslKWg6qW',
+        model: 'eleven_v4',
       },
       mockFetch
     );
@@ -310,14 +321,14 @@ test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidas
     assert.equal(capturedHeaders['xi-api-key'], 'el-test-secret-key');
     assert.equal(capturedHeaders['content-type'], 'application/json');
     assert.equal(capturedBody.text, 'Halo penonton Shorts Indonesia');
-    assert.equal(capturedBody.model_id, 'eleven_multilingual_v2');
+    assert.equal(capturedBody.model_id, 'eleven_v4');
     assert.deepEqual(capturedBody.voice_settings, {
       stability: 0.5,
       similarity_boost: 0.75,
     });
     assert.equal(res.format, 'mp3');
     assert.equal(res.mimeType, 'audio/mpeg');
-    assert.equal(res.model, 'eleven_multilingual_v2');
+    assert.equal(res.model, 'eleven_v4');
     assert.deepEqual(new Uint8Array(Buffer.from(res.audioBase64, 'base64')), mp3Bytes);
 
     // 5. Error upstream ElevenLabs diteruskan apa adanya (mis. voice not found / kuota habis)
@@ -327,7 +338,7 @@ test('callElevenLabsTts mengirim header xi-api-key + body yang benar, memvalidas
           {
             text: 'Tes voice tidak ditemukan',
             voice: 'voiceSalah123',
-            model: 'eleven_v3',
+            model: 'eleven_v4',
           },
           async () =>
             new Response(
@@ -388,7 +399,7 @@ test('POST /api/tts/generate cabang elevenlabs: validasi key/voice/model, peneru
           headers: jsonHeaders,
           body: JSON.stringify({
             providerId: 'elevenlabs',
-            model: 'eleven_multilingual_v2',
+            model: 'eleven_v4',
             text: 'Halo',
             voice: 'zvwdXkM826FoslKWg6qW',
           }),
@@ -419,20 +430,20 @@ test('POST /api/tts/generate cabang elevenlabs: validasi key/voice/model, peneru
           headers: jsonHeaders,
           body: JSON.stringify({
             providerId: 'elevenlabs',
-            model: 'eleven_multilingual_v2',
+            model: 'eleven_v4',
             text: 'Halo',
             voice: '',
           }),
         });
         assert.equal(emptyVoiceRes.status, 400);
 
-        // 3. Model di luar allowlist -> 400
+        // 3. Model berformat tidak valid -> 400 (model kustom valid tidak ditolak allowlist)
         const badModelRes = await prevFetch(`${baseUrl}/api/tts/generate`, {
           method: 'POST',
           headers: jsonHeaders,
           body: JSON.stringify({
             providerId: 'elevenlabs',
-            model: 'eleven_unknown_model',
+            model: 'eleven unknown model!',
             text: 'Halo',
             voice: 'zvwdXkM826FoslKWg6qW',
           }),
@@ -466,7 +477,7 @@ test('POST /api/tts/generate cabang elevenlabs: validasi key/voice/model, peneru
             headers: jsonHeaders,
             body: JSON.stringify({
               providerId: 'elevenlabs',
-              model: 'eleven_multilingual_v2',
+              model: 'eleven_v4',
               text: 'Narasi ElevenLabs Indonesia',
               voice: 'zvwdXkM826FoslKWg6qW',
               format: 'mp3',
@@ -478,7 +489,7 @@ test('POST /api/tts/generate cabang elevenlabs: validasi key/voice/model, peneru
             'https://api.elevenlabs.io/v1/text-to-speech/zvwdXkM826FoslKWg6qW'
           );
           assert.equal(upstreamApiKey, 'el-route-test-key');
-          assert.equal(upstreamPayload.model_id, 'eleven_multilingual_v2');
+          assert.equal(upstreamPayload.model_id, 'eleven_v4');
           assert.equal(upstreamPayload.text, 'Narasi ElevenLabs Indonesia');
           assert.deepEqual(upstreamPayload.voice_settings, {
             stability: 0.5,
@@ -491,7 +502,7 @@ test('POST /api/tts/generate cabang elevenlabs: validasi key/voice/model, peneru
             ['audioBase64', 'format', 'latencyMs', 'mimeType', 'model', 'providerId', 'voice'].sort()
           );
           assert.equal(okBody.providerId, 'elevenlabs');
-          assert.equal(okBody.model, 'eleven_multilingual_v2');
+          assert.equal(okBody.model, 'eleven_v4');
           assert.equal(okBody.voice, 'zvwdXkM826FoslKWg6qW');
           assert.equal(okBody.format, 'mp3');
           assert.equal(okBody.mimeType, 'audio/mpeg');
@@ -508,3 +519,26 @@ test('POST /api/tts/generate cabang elevenlabs: validasi key/voice/model, peneru
   resetAuthStateForTests();
 });
 
+
+test('ElevenLabs dialogue timestamps, SFX, dan musik memakai endpoint yang benar', async () => {
+  await withEnv({ ELEVENLABS_API_KEY: 'test-key' }, async () => {
+    const calls: Array<{ url: string; body: any }> = [];
+    const mockFetch: typeof fetch = async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      if (String(url).includes('with-timestamps')) {
+        return Response.json({ audio_base64: Buffer.from([1,2,3]).toString('base64'), alignment: { characters: ['H'] } });
+      }
+      return new Response(new Uint8Array([1,2,3]), { headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+    const dialogue = await callElevenLabsDialogue([{ text: 'Halo', voiceId: 'voice123' }], 'eleven_v4', undefined, mockFetch);
+    await callElevenLabsSoundEffect('notifikasi ponsel', 3, undefined, mockFetch);
+    await callElevenLabsMusic('piano lembut', 30, undefined, mockFetch);
+    assert.deepEqual(dialogue.alignment, { characters: ['H'] });
+    assert.equal(calls[0].url, 'https://api.elevenlabs.io/v1/text-to-dialogue/with-timestamps');
+    assert.deepEqual(calls[0].body.inputs, [{ text: 'Halo', voice_id: 'voice123' }]);
+    assert.equal(calls[0].body.model_id, 'eleven_v4');
+    assert.equal(calls[1].url, 'https://api.elevenlabs.io/v1/sound-generation');
+    assert.equal(calls[2].url, 'https://api.elevenlabs.io/v1/music');
+    assert.equal(calls[2].body.music_length_ms, 30000);
+  });
+});

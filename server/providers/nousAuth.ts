@@ -6,6 +6,7 @@ import type {
   NousOAuthStatusResponse,
 } from '../../shared/api';
 import { getEnv, recordCatalogFreeModels } from '../config';
+import { isProviderDisabled } from '../providerKeys';
 import { ProviderCallError, sanitizeErrorMessage } from './types';
 
 export const NOUS_PORTAL_BASE = 'https://portal.nousresearch.com';
@@ -130,6 +131,7 @@ export function markNousTested(value: boolean): void {
 }
 
 export function hasNousCredentials(): boolean {
+  if (isProviderDisabled('nous')) return false;
   if (getEnv().nousApiKey.length > 0) return true;
   if (!oauthSession) return false;
   if (oauthSession.expiresAtMs && Date.now() >= oauthSession.expiresAtMs && !oauthSession.refreshToken) {
@@ -139,6 +141,9 @@ export function hasNousCredentials(): boolean {
 }
 
 export function getNousOAuthStatus(): NousOAuthStatusResponse {
+  if (isProviderDisabled('nous')) {
+    return { connected: false, authMethod: 'none', hasRefreshToken: false };
+  }
   const envKey = getEnv().nousApiKey;
   if (oauthSession && oauthSession.accessToken.length > 0) {
     const expiredWithoutRefresh =
@@ -470,6 +475,14 @@ export async function refreshNousAccessToken(fetchFn: typeof fetch = fetch): Pro
 export async function getNousAccessToken(
   fetchFn: typeof fetch = fetch
 ): Promise<{ token: string; authMethod: 'oauth' | 'api_key' }> {
+  if (isProviderDisabled('nous')) {
+    throw new ProviderCallError(
+      'capability_missing',
+      400,
+      'Nous diputus dari app. Klik Sambungkan ulang di layar Koneksi untuk menghidupkannya lagi.',
+      false
+    );
+  }
   if (oauthSession && oauthSession.accessToken.length > 0) {
     const nearExpiry =
       oauthSession.expiresAtMs !== undefined && Date.now() >= oauthSession.expiresAtMs - 60_000;

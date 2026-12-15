@@ -94,6 +94,17 @@ export const StepList: React.FC<StepListProps> = ({
                 )}
                 <StatusBadge value={step.status} kind="step" />
 
+                {step.status === 'skipped' && !isBusy && stepId !== 'compliance' && (
+                  <button
+                    type="button"
+                    onClick={() => onRetryStep(stepId)}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
+                  >
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                    <span>Jalankan langkah ini</span>
+                  </button>
+                )}
+
                 {step.status === 'failed' && !isBusy && (
                   <div className="flex items-center gap-1.5">
                     <button
@@ -119,7 +130,13 @@ export const StepList: React.FC<StepListProps> = ({
               </div>
 
               {step.error && (
-                <p className="w-full pl-8 text-xs text-rose-300">{step.error}</p>
+                <p
+                  className={`w-full pl-8 text-xs ${
+                    step.status === 'skipped' ? 'text-amber-300' : 'text-rose-300'
+                  }`}
+                >
+                  {step.error}
+                </p>
               )}
             </div>
           );

@@ -34,7 +34,10 @@ export const AccessibleDialog: React.FC<AccessibleDialogProps> = ({
         containerRef.current?.focus();
       }
     };
-    const rafId = window.requestAnimationFrame(focusFirst);
+    const rafId =
+      typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame(focusFirst)
+        : (setTimeout(focusFirst, 0) as unknown as number);
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -62,7 +65,11 @@ export const AccessibleDialog: React.FC<AccessibleDialogProps> = ({
 
     document.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.cancelAnimationFrame(rafId);
+      if (typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      } else {
+        clearTimeout(rafId);
+      }
       document.removeEventListener('keydown', handleKeyDown);
       if (rootEl) {
         rootEl.inert = false;

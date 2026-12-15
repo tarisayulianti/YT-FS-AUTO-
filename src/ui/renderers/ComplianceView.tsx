@@ -129,6 +129,39 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({
             {data.notes}
           </p>
         )}
+
+        {data.checks && (
+          <div className="space-y-1.5" data-compliance-checks="">
+            {(
+              [
+                ['Konsen aktor', data.checks.actorConsent],
+                ['Label AI/disclosure', data.checks.aiDisclosure],
+                ['Lisensi musik', data.checks.musicLicense],
+              ] as const
+            ).map(([labelText, check]) => (
+              <p key={labelText} className="text-xs leading-relaxed text-slate-300">
+                <span className="font-semibold text-slate-100">{labelText}: </span>
+                <span
+                  className={
+                    check.status === 'pass'
+                      ? 'text-emerald-300'
+                      : check.status === 'fail'
+                        ? 'text-rose-300'
+                        : 'text-slate-400'
+                  }
+                >
+                  {check.status === 'pass'
+                    ? 'lolos'
+                    : check.status === 'fail'
+                      ? 'belum beres'
+                      : 'tidak berlaku'}
+                </span>
+                {' — '}
+                {check.evidence}
+              </p>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Daftar Issues */}

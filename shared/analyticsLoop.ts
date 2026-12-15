@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PLATFORMS } from './constants';
+import { ProfileLabelSchema } from './profileLabel';
 
 const PlatformSchema = z.enum(PLATFORMS);
 
@@ -8,6 +9,14 @@ export const VideoAnalyticsEntrySchema = z.object({
   recordedAt: z.string().min(1).max(64),
   title: z.string().trim().min(1, 'Judul video wajib diisi.').max(300),
   platform: PlatformSchema,
+  /**
+   * Label niche video saat dicatat, untuk penyaringan validasi niche.
+   * Opsional agar entri lama tetap valid; entri tanpa label tidak
+   * diatribusikan diam-diam ke niche mana pun.
+   */
+  niche: z.string().trim().min(1).max(500).optional(),
+  /** Profil pemilik saat dicatat; entri lama tanpa label profil. */
+  profileLabel: ProfileLabelSchema.optional(),
   views: z.number().finite().min(0),
   impressions: z.number().finite().min(0),
   ctrPercent: z.number().finite().min(0).max(100),
@@ -172,6 +181,54 @@ export function buildAnalyticsSummary(
     observations,
     recentEntries: validEntries,
   });
+}
+
+/**
+ * Item audit 7: mengubah catatan per video tersimpan (maks 50, sama dengan
+ * batas ringkasan + persistensi) menjadi teks CSV yang bisa dibaca Analis
+ * Performa sebagai `metricsText`.
+ *
+ * Kepala kolom dipilih agar cocok dengan parser gerbang Analis
+ * (`parseAnalystMetrics` di agentSchemas): "Impresi" dibaca sebagai
+ * impresi (dipakai cek minimum 1.000 impresi/video), "Retensi 3-5 detik"
+ * sebagai retensi awal, "APV", "CTR", dan "Durasi (detik)" sebagai durasi.
+ * "Tontonan" tidak dibaca gerbang tapi terlihat model sebagai konteks.
+ * Judul dibersihkan dari koma/kutip/baris baru agar tidak menggeser kolom
+ * (parser gerbang memisah baris secara naif per koma); angka persen
+ * ditulis apa adanya dari catatan.
+ * Retensi 3-5 detik yang tidak tercatat dibiarkan kosong supaya gerbang
+ * menandainya "belum tercatat", bukan ditebak. Catatan observasi bebas
+ * tidak ikut — bukan metrik.
+ */
+export function formatAnalyticsEntriesAsCsv(
+  entries: readonly VideoAnalyticsEntry[]
+): string {
+  const validEntries = entries.slice(0, 50);
+  if (validEntries.length === 0) return '';
+  const formatPct = (value: number): string =>
+    `${value.toFixed(2).replace(/\.?0+$/, '')}%`;
+  const sanitizeTitle = (title: string): string => {
+    const cleaned = title.replace(/["\r\n,;]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return cleaned || '(tanpa judul)';
+  };
+  const lines = ['Judul,Platform,Impresi,Tontonan,Retensi 3-5 detik,APV,CTR,Durasi (detik)'];
+  for (const entry of validEntries) {
+    lines.push(
+      [
+        sanitizeTitle(entry.title),
+        entry.platform,
+        String(Math.round(entry.impressions)),
+        String(Math.round(entry.views)),
+        entry.retentionEarlyPercent === undefined
+          ? ''
+          : formatPct(entry.retentionEarlyPercent),
+        formatPct(entry.avgViewPercent),
+        formatPct(entry.ctrPercent),
+        String(Math.round(entry.durationSec)),
+      ].join(',')
+    );
+  }
+  return lines.join('\n');
 }
 
 /**

@@ -20,7 +20,9 @@ import {
   type HistoryEntry,
   type KnowledgeBlock,
   type Platform,
+  VoiceSourceSchema,
 } from './schemas';
+import { ProductionPlanSchema, episodeMusicPrompt } from './production';
 import {
   SentenceRangeSchema,
   SentenceTimestampSchema,
@@ -263,7 +265,18 @@ export const EdlClipSchema = z
     audio: EdlClipAudioSchema.optional(),
     sentenceTimestamps: z.array(SentenceTimestampSchema).optional(),
     sentenceTimestampEstimated: z.boolean().optional(),
+    /** Penanda klip hasil productionPlan (dialog/SFX/musik per adegan). */
+    actorId: z.string().trim().min(1).max(100).optional(),
+    voiceId: z.string().trim().min(1).max(64).optional(),
+    productionShotNo: z.number().int().min(1).max(100).optional(),
+    audioKind: z.enum(['dialogue', 'sound_effect', 'music']).optional(),
     ttsMeasuredDurationSec: z.number().finite().min(0).optional(),
+    /**
+     * Offset mulai di dalam file aset sumber (detik). Dipakai klip dialog
+     * hasil generate gabungan satu episode: banyak klip berbagi satu aset,
+     * tiap klip memutar segmennya sendiri mulai offset ini.
+     */
+    sourceOffsetSec: z.number().finite().min(0).max(86400).optional(),
     isMockTts: z.boolean().optional(),
     boundSentenceRange: SentenceRangeSchema.optional(),
   })
@@ -357,10 +370,18 @@ export const EdlProjectSchema = z.object({
   totalDurationSec: z.number().finite().min(0).max(86400),
   voiceTrack: EdlVoiceTrackParamSchema,
   trackAudio: EdlProjectTrackAudioSchema.optional(),
+  /**
+   * Sumber suara narasi episode ini (per proyek EDL, bukan global).
+   * Opsional agar EDL lama tetap terbaca; tanpa field ini sumber diputuskan
+   * dari status kunci ElevenLabs (lihat shared/voiceSource.ts).
+   */
+  voiceSource: VoiceSourceSchema.optional(),
   clips: z.array(EdlClipSchema).max(500),
   knowledgeRefs: z.array(EdlKnowledgeRefSchema).max(32),
   modelRefs: z.array(EdlModelAttributionSchema).max(20),
   ttsModelRef: EdlTtsAttributionSchema.optional(),
+  /** Rencana produksi sumber EDL ini (bila diimpor dari output visual beraktor). */
+  productionPlan: ProductionPlanSchema.optional(),
   aiLabelConfirmed: z.boolean().optional(),
   contentPolicyConfirmed: z.boolean().optional(),
   updatedAt: z.string().min(1).max(64),
@@ -502,7 +523,248 @@ export interface ImportHistoryToEdlOptions {
 }
 
 /**
- * Mengonversi satu entri riwayat pipeline Studio Video menjadi EDL awal tervalidasi Zod.
+ * Klip EDL dari productionPlan: video per adegan (prompt gambar kunci +
+ * image-to-video sebagai kebutuhan aset — gambar kunci yang sudah dibuat di
+ * Rencana Video dipasang ke klip adegan oleh attachKeyframeAssetsToEdl saat
+ * impor di Rakit Video; eksekutor image-to-video belum ada), dialog
+ * aktor per baris di track voice, subtitle per adegan, SFX per adegan, dan
+ * satu klip musik sepanjang video. Audio ElevenLabs dibuat dari Rakit Video
+ * lalu terpasang sebagai assetId pada klip-klip ini.
+ */
+function buildProductionPlanClips(
+  plan: NonNullable<VisualOutput['productionPlan']>,
+  ensureUniqueId: (baseId: string) => string
+): EdlClip[] {
+  const clips: EdlClip[] = [];
+  const actorById = new Map(plan.actors.map((a) => [a.id, a]));
+  const shots = [...plan.shots].sort((a, b) => a.shotNo - b.shotNo);
+  let cursor = 0;
+
+  for (const shot of shots) {
+    const startSec = roundSec(cursor);
+    const dur = roundSec(Math.max(0.1, shot.durationSec));
+    const actorNames = shot.actorIds
+      .map((id) => actorById.get(id)?.characterName ?? id)
+      .join(', ');
+    // Foto referensi utama per shot (assetId saja, tanpa base64); rencana
+    // lama tanpa field ini diturunkan dari foto utama aktor shot.
+    const shotRefs =
+      shot.referencePhotos ??
+      shot.actorIds.flatMap((actorId) => {
+        const primary = actorById
+          .get(actorId)
+          ?.referencePhotos.find((photo) => photo.role === 'primary');
+        return primary ? [{ actorId, assetId: primary.assetId, role: 'primary' as const }] : [];
+      });
+    const promptText = [
+      `Lokasi: ${shot.location}`,
+      `Aktor: ${actorNames || '-'}`,
+      `Foto referensi utama: ${shotRefs.map((r) => `${r.actorId}=${r.assetId}`).join(', ') || '-'}`,
+      `Emosi/aksi: ${shot.emotion} — ${shot.action}`,
+      `Kamera: ${shot.camera}`,
+      `Gambar kunci: ${shot.keyframePrompt}`,
+      `Image-to-video: ${shot.imageToVideoPrompt}`,
+      `Transisi: ${shot.transition}`,
+    ]
+      .join('\n')
+      .slice(0, 4000);
+
+    clips.push({
+      id: ensureUniqueId(`clip_plan_shot_${shot.shotNo}`),
+      track: 'video',
+      layer: 0,
+      startSec,
+      durationSec: dur,
+      sourceType: 'asset',
+      assetSource:
+        `Gambar kunci + image-to-video adegan ${shot.shotNo} (gambar kunci yang sudah dibuat di Rencana Video dipasang otomatis ke EDL saat impor di Rakit Video; adegan tanpa gambar kunci tetap butuh file; eksekutor image-to-video belum ada; prompt lengkap di teks klip): ${shot.keyframePrompt}`.slice(
+          0,
+          1000
+        ),
+      text: promptText,
+      label: `Adegan ${shot.shotNo}: ${shot.location}`.slice(0, 200),
+      sourceRef: `production_shot_${shot.shotNo}`,
+      productionShotNo: shot.shotNo,
+      motion: { preset: 'none', intensity: 0.25 },
+      colorGrading: { ...DEFAULT_CLIP_COLOR_GRADING },
+      audio: { ...DEFAULT_CLIP_AUDIO },
+    });
+
+    // Dialog aktor: bagi durasi adegan proporsional panjang teks tiap baris.
+    const totalChars = shot.dialogue.reduce((sum, line) => sum + Math.max(1, line.text.length), 0);
+    let dialogueCursor = startSec;
+    shot.dialogue.forEach((line, lineIdx) => {
+      const isLast = lineIdx === shot.dialogue.length - 1;
+      const lineDur = isLast
+        ? roundSec(Math.max(0.1, startSec + dur - dialogueCursor))
+        : roundSec(Math.max(0.1, (Math.max(1, line.text.length) / totalChars) * dur));
+      const actor = actorById.get(line.actorId);
+      clips.push({
+        id: ensureUniqueId(`clip_plan_dialogue_${shot.shotNo}_${lineIdx + 1}`),
+        track: 'voice',
+        layer: 0,
+        startSec: roundSec(dialogueCursor),
+        durationSec: lineDur,
+        sourceType: 'text',
+        text: line.text,
+        label: `Dialog ${actor?.characterName ?? line.actorId}`.slice(0, 200),
+        voiceDirection: line.emotion,
+        sourceRef: `production_shot_${shot.shotNo}_dialogue_${lineIdx + 1}`,
+        actorId: line.actorId,
+        ...(actor?.voiceId ? { voiceId: actor.voiceId } : {}),
+        productionShotNo: shot.shotNo,
+        audioKind: 'dialogue',
+        audio: { ...DEFAULT_CLIP_AUDIO },
+        sentenceTimestamps: computeSentenceTimestamps(line.text, dialogueCursor, lineDur),
+        sentenceTimestampEstimated: true,
+      });
+      dialogueCursor = roundSec(dialogueCursor + lineDur);
+    });
+
+    if (shot.subtitleText.trim()) {
+      clips.push({
+        id: ensureUniqueId(`clip_plan_subtitle_${shot.shotNo}`),
+        track: 'text',
+        layer: 1,
+        startSec,
+        durationSec: dur,
+        sourceType: 'text',
+        text: shot.subtitleText.trim(),
+        textPosition: 'bottom',
+        label: `Subtitle adegan ${shot.shotNo}`,
+        // Samakan sourceRef dengan dialog pertama agar gaya/posisi subtitle
+        // mengikuti cue timestamp dialog adegan ini.
+        sourceRef:
+          shot.dialogue.length > 0
+            ? `production_shot_${shot.shotNo}_dialogue_1`
+            : `production_shot_${shot.shotNo}_subtitle`,
+        productionShotNo: shot.shotNo,
+        textStyle: { ...DEFAULT_CLIP_TEXT_STYLE },
+      });
+    }
+
+    if (shot.soundEffects.length > 0) {
+      const sfxPrompt = shot.soundEffects.join(', ');
+      clips.push({
+        id: ensureUniqueId(`clip_plan_sfx_${shot.shotNo}`),
+        track: 'sfx',
+        layer: 0,
+        startSec,
+        durationSec: dur,
+        sourceType: 'asset',
+        assetSource: `SFX ElevenLabs adegan ${shot.shotNo}: ${sfxPrompt}`.slice(0, 1000),
+        text: sfxPrompt.slice(0, 4000),
+        label: `SFX adegan ${shot.shotNo}`,
+        sourceRef: `production_shot_${shot.shotNo}_sfx`,
+        productionShotNo: shot.shotNo,
+        audioKind: 'sound_effect',
+        audio: { ...DEFAULT_CLIP_AUDIO },
+      });
+    }
+
+    cursor = roundSec(cursor + dur);
+  }
+
+  // Satu klip musik episode: arahan yang sama di semua shot tidak diulang.
+  const musicPrompt = episodeMusicPrompt(shots);
+  if (musicPrompt.trim() && cursor > 0) {
+    clips.push({
+      id: ensureUniqueId('clip_plan_music'),
+      track: 'music',
+      layer: 0,
+      startSec: 0,
+      durationSec: roundSec(cursor),
+      sourceType: 'asset',
+      assetSource: `Musik ElevenLabs: ${musicPrompt}`.slice(0, 1000),
+      text: musicPrompt.slice(0, 4000),
+      label: 'Musik rencana produksi',
+      sourceRef: 'production_music',
+      audioKind: 'music',
+      audio: { volume: 0.35, muted: false, fadeInSec: 0.5, fadeOutSec: 1 },
+    });
+  }
+
+  return clips;
+}
+
+export interface KeyframeAssetLink {
+  /** Nomor adegan rencana produksi (productionShotNo). */
+  shotNo: number;
+  /** ID aset IndexedDB gambar kunci adegan ini. */
+  assetId: string;
+  /** True bila gambar hasil simulasi Mock (bukan model gambar nyata). */
+  isMock?: boolean;
+}
+
+export interface AttachKeyframeAssetsResult {
+  edl: EdlProject;
+  /** Nomor adegan yang berhasil dipasangi gambar kunci. */
+  attachedShotNos: number[];
+  /** Nomor adegan dari daftar yang tidak punya klip adegan di EDL ini. */
+  skippedShotNos: number[];
+}
+
+/**
+ * Pasang gambar kunci yang sudah dibuat di Rencana Video (tersimpan di
+ * IndexedDB) ke klip adegan EDL hasil productionPlan — assetId per adegan.
+ * Klip adegan berubah track 'video' -> 'image' karena yang dipasang adalah
+ * GAMBAR DIAM, bukan video AI bergerak (eksekutor image-to-video belum ada);
+ * motion zoom_in memberi efek gerak ringan pada gambar diam saat render.
+ * Klip tanpa gambar kunci tidak diubah. Fungsi murni (tanpa IndexedDB):
+ * pemanggil yang memuat daftar aset gambar kunci dari IndexedDB.
+ */
+export function attachKeyframeAssetsToEdl(
+  edlInput: EdlProject,
+  keyframes: readonly KeyframeAssetLink[]
+): AttachKeyframeAssetsResult {
+  const edl = EdlProjectSchema.parse(edlInput);
+  const byShot = new Map<number, KeyframeAssetLink>();
+  for (const link of keyframes) {
+    if (!Number.isInteger(link.shotNo) || link.shotNo < 1) continue;
+    if (!link.assetId?.trim()) continue;
+    if (!byShot.has(link.shotNo)) byShot.set(link.shotNo, link);
+  }
+  const attachedShotNos: number[] = [];
+  const matchedShotNos = new Set<number>();
+  const nextClips = edl.clips.map((clip) => {
+    if (clip.productionShotNo == null) return clip;
+    const link = byShot.get(clip.productionShotNo);
+    if (!link) return clip;
+    if (clip.track !== 'video' && clip.track !== 'image') return clip;
+    matchedShotNos.add(clip.productionShotNo);
+    if (!attachedShotNos.includes(clip.productionShotNo)) {
+      attachedShotNos.push(clip.productionShotNo);
+    }
+    const motion =
+      clip.motion?.preset && clip.motion.preset !== 'none'
+        ? clip.motion
+        : { preset: 'zoom_in' as const, intensity: 0.25 };
+    return {
+      ...clip,
+      track: 'image' as const,
+      sourceType: 'asset' as const,
+      assetId: link.assetId.trim(),
+      motion,
+      assetSource: `Gambar kunci adegan ${clip.productionShotNo} (gambar diam — bukan video AI bergerak; image-to-video belum ada; efek gerak hanya menggerakkan gambar diam)${link.isMock ? ' [SIMULASI MOCK]' : ''}`.slice(
+        0,
+        1000
+      ),
+    };
+  });
+  const skippedShotNos = [...byShot.keys()].filter((n) => !matchedShotNos.has(n));
+  return {
+    edl: EdlProjectSchema.parse({
+      ...edl,
+      clips: nextClips,
+      updatedAt: new Date().toISOString(),
+    }),
+    attachedShotNos: attachedShotNos.sort((a, b) => a - b),
+    skippedShotNos: skippedShotNos.sort((a, b) => a - b),
+  };
+}
+
+/**
+ * Mengonversi satu entri riwayat pipeline Rencana Video menjadi EDL awal tervalidasi Zod.
  * - Section naskah -> klip voice + klip teks
  * - Shot list -> klip visual (video/image) dengan kebutuhan aset per shot (`assetSource`)
  * - `voiceDirection` -> parameter voice track EDL & klip voice
@@ -528,9 +790,11 @@ export function importHistoryToEdl(
     );
   }
 
+  const productionPlan = visualData?.productionPlan;
   const chosenTitle =
     packagingData?.titles[entry.selection.titleIndex]?.trim() ||
     packagingData?.titles[0]?.trim() ||
+    productionPlan?.title.trim() ||
     entry.input.topic.trim() ||
     'Proyek Tanpa Judul';
 
@@ -560,7 +824,13 @@ export function importHistoryToEdl(
     sentenceTimestamps?: SentenceTimestamp[];
   }> = [];
 
-  if (scriptData) {
+  // Bila ada productionPlan, EDL dibangun dari plan (dialog aktor, SFX,
+  // musik, subtitle per adegan). Tanpa plan, jalur naskah + shotList lama.
+  if (productionPlan) {
+    clips.push(...buildProductionPlanClips(productionPlan, ensureUniqueId));
+  }
+
+  if (!productionPlan && scriptData) {
     let voiceCursor = 0;
     const defaultTextPos: EdlTextPosition =
       entry.input.targetPlatform === 'youtube_long' ? 'bottom' : 'center';
@@ -612,7 +882,7 @@ export function importHistoryToEdl(
     });
   }
 
-  if (visualData) {
+  if (!productionPlan && visualData) {
     const rawShots = visualData.shotList.map((shot) => ({
       no: shot.no,
       durationSec: Math.max(1, shot.durationSec),
@@ -658,6 +928,8 @@ export function importHistoryToEdl(
     sourceHistoryId: entry.id,
     title: chosenTitle.slice(0, 300),
     targetPlatform: entry.input.targetPlatform,
+    ...(productionPlan ? { outputAspectRatio: productionPlan.aspectRatio, productionPlan } : {}),
+    ...(entry.input.voiceSource ? { voiceSource: entry.input.voiceSource } : {}),
     totalDurationSec: computeEdlTotalDuration(clips),
     voiceTrack: {
       direction: voiceDirection,
@@ -763,4 +1035,184 @@ export function resyncEdlAfterVoiceDurationUpdate(
     totalDurationSec: computeEdlTotalDuration(nextClips),
     updatedAt: new Date().toISOString(),
   });
+}
+
+export interface SyncEdlAfterGeneratedAudioResult {
+  edl: EdlProject;
+  /** Selisih durasi nyata vs durasi klip sebelumnya (0 bila tidak digeser). */
+  deltaSec: number;
+  shiftedClipIds: string[];
+  extendedClipIds: string[];
+  /** Jejak jujur hal yang tidak bisa/tidak ikut disinkronkan. */
+  notes: string[];
+}
+
+/**
+ * Sinkronkan timeline setelah audio hasil generate (dialog/SFX/musik rencana
+ * produksi) terukur durasi nyatanya di browser:
+ * - Dialog (track voice): durasi klip = durasi nyata; klip yang mulai
+ *   sesudahnya bergeser sebesar selisih; klip visual/subtitle yang membentang
+ *   melewati akhir dialog lama memanjang/memendek mengikuti; timestamp
+ *   kalimat klip sesudahnya ikut bergeser. SFX/musik overlay yang membentang
+ *   dan BELUM ter-generate ikut menyesuaikan durasi rencananya (agar request
+ *   generate berikutnya memakai durasi baru); yang SUDAH punya aset audio
+ *   tidak diubah melebihi audionya sendiri — dicatat di notes.
+ * - SFX/musik: durasi klip = durasi nyata, klip lain tidak digeser (overlay,
+ *   bukan penggerak urutan). Musik lebih pendek dari video = celah di akhir
+ *   dicatat; lebih panjang = total durasi memanjang mengikuti audionya.
+ * - Durasi tidak terukur/invalid: timeline TIDAK diubah dan alasannya dicatat
+ *   (tidak menggeser diam-diam).
+ * Alignment ElevenLabs (bila diberikan) dipakai apa adanya sebagai timestamp
+ * subtitle (isEstimated=false), di-clamp ke akhir klip; tanpa alignment,
+ * timestamp estimasi dihitung ulang dalam durasi nyata.
+ */
+export function syncEdlAfterGeneratedAudioDuration(
+  edlInput: EdlProject,
+  clipId: string,
+  actualDurationSec: number | null,
+  options: { sentenceTimestamps?: SentenceTimestamp[] | null } = {}
+): SyncEdlAfterGeneratedAudioResult {
+  const edl = EdlProjectSchema.parse(edlInput);
+  const target = edl.clips.find((c) => c.id === clipId);
+  if (!target) {
+    return {
+      edl,
+      deltaSec: 0,
+      shiftedClipIds: [],
+      extendedClipIds: [],
+      notes: [`Klip ${clipId} tidak ditemukan; timeline tidak diubah.`],
+    };
+  }
+  if (
+    actualDurationSec === null ||
+    !Number.isFinite(actualDurationSec) ||
+    actualDurationSec <= 0
+  ) {
+    return {
+      edl,
+      deltaSec: 0,
+      shiftedClipIds: [],
+      extendedClipIds: [],
+      notes: [
+        `Durasi audio "${target.label || target.id}" tidak terukur di browser; durasi klip dan timeline tidak diubah.`,
+      ],
+    };
+  }
+
+  const actual = roundSec(Math.max(0.1, actualDurationSec));
+  const deltaSec = roundSec(actual - target.durationSec);
+  const notes: string[] = [];
+  const shiftedClipIds: string[] = [];
+  const extendedClipIds: string[] = [];
+  const isDialogue = target.audioKind === 'dialogue' || target.track === 'voice';
+  const oldEnd = roundSec(target.startSec + target.durationSec);
+  const eps = 0.001;
+
+  const alignment =
+    options.sentenceTimestamps && options.sentenceTimestamps.length > 0
+      ? options.sentenceTimestamps.map((st) => {
+          const startSec = roundSec(Math.min(st.startSec, target.startSec + actual - 0.01));
+          const endSec = roundSec(
+            Math.max(startSec + 0.01, Math.min(st.endSec, target.startSec + actual))
+          );
+          return { ...st, startSec, endSec, durationSec: roundSec(endSec - startSec) };
+        })
+      : null;
+
+  const nextClips = edl.clips.map((clip) => {
+    if (clip.id === target.id) {
+      const narration = clip.text?.trim() ?? '';
+      return {
+        ...clip,
+        durationSec: actual,
+        ttsMeasuredDurationSec: actual,
+        ...(alignment
+          ? { sentenceTimestamps: alignment, sentenceTimestampEstimated: false }
+          : isDialogue && narration
+            ? {
+                sentenceTimestamps: computeSentenceTimestamps(narration, clip.startSec, actual),
+                sentenceTimestampEstimated: true,
+              }
+            : {}),
+      };
+    }
+    if (!isDialogue || deltaSec === 0) return clip;
+
+    if (clip.startSec >= oldEnd - eps) {
+      shiftedClipIds.push(clip.id);
+      const startSec = roundSec(Math.max(0, clip.startSec + deltaSec));
+      const shift = roundSec(startSec - clip.startSec);
+      return {
+        ...clip,
+        startSec,
+        ...(clip.sentenceTimestamps
+          ? {
+              sentenceTimestamps: clip.sentenceTimestamps.map((st) => ({
+                ...st,
+                startSec: roundSec(st.startSec + shift),
+                endSec: roundSec(st.endSec + shift),
+              })),
+            }
+          : {}),
+      };
+    }
+    const clipEnd = roundSec(clip.startSec + clip.durationSec);
+    if (clipEnd >= oldEnd - eps && clip.startSec < oldEnd - eps) {
+      if (
+        clip.track === 'video' ||
+        clip.track === 'image' ||
+        clip.track === 'text' ||
+        !clip.assetId
+      ) {
+        const durationSec = roundSec(clip.durationSec + deltaSec);
+        if (durationSec < 0.1) {
+          notes.push(
+            `Klip "${clip.label || clip.id}" tidak bisa memendek mengikuti dialog (batas minimum 0,1 detik); akhirnya tidak lagi sejajar akhir adegan.`
+          );
+          extendedClipIds.push(clip.id);
+          return { ...clip, durationSec: 0.1 };
+        }
+        extendedClipIds.push(clip.id);
+        return { ...clip, durationSec };
+      }
+      // Overlay audio (SFX/musik) yang sudah ter-generate: durasinya milik
+      // audionya sendiri, tidak dipanjangkan/dipendekkan mengikuti dialog.
+      notes.push(
+        `Klip audio "${clip.label || clip.id}" tidak diubah durasinya mengikuti dialog; akhir klipnya mungkin tidak lagi sejajar akhir adegan/video.`
+      );
+    }
+    return clip;
+  });
+
+  const totalDurationSec = computeEdlTotalDuration(nextClips);
+  if (target.audioKind === 'music' && deltaSec !== 0) {
+    const otherEnd = computeEdlTotalDuration(nextClips.filter((c) => c.id !== target.id));
+    if (actual < otherEnd - eps) {
+      notes.push(
+        `Musik nyata ${actual} detik lebih pendek dari video ${otherEnd} detik; ada celah tanpa musik di akhir (klip lain tidak digeser).`
+      );
+    } else if (actual > otherEnd + eps) {
+      notes.push(
+        `Musik nyata ${actual} detik lebih panjang dari video ${otherEnd} detik; total durasi memanjang mengikuti musik.`
+      );
+    }
+  }
+  if (target.audioKind === 'sound_effect' && target.startSec + actual > edl.totalDurationSec + eps) {
+    notes.push(
+      `SFX nyata berakhir di ${roundSec(target.startSec + actual)} detik, melewati total durasi sebelumnya ${edl.totalDurationSec} detik; total durasi memanjang mengikuti SFX.`
+    );
+  }
+
+  return {
+    edl: EdlProjectSchema.parse({
+      ...edl,
+      clips: nextClips,
+      totalDurationSec,
+      updatedAt: new Date().toISOString(),
+    }),
+    deltaSec,
+    shiftedClipIds,
+    extendedClipIds,
+    notes,
+  };
 }

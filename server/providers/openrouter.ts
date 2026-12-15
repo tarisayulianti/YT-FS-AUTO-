@@ -1,5 +1,12 @@
 import type { ProviderModelItem, ProviderModelsResponse } from '../../shared/api';
-import { getEnv, recordCatalogFreeModels } from '../config';
+import {
+  getCatalogModelReasoning,
+  getEnv,
+  recordCatalogFreeModels,
+  recordCatalogModelReasoning,
+  recordCatalogModelSearchSupport,
+} from '../config';
+import { isProviderDisabled } from '../providerKeys';
 import {
   combineAbortSignals,
   parseRetryAfterMs,
@@ -11,10 +18,32 @@ import {
   type LLMResponse,
 } from './types';
 
-const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
-const OPENROUTER_SPEECH_URL = 'https://openrouter.ai/api/v1/audio/speech';
 const MAX_TTS_AUDIO_BYTES = 15 * 1024 * 1024;
+
+function getOpenRouterBaseUrl(): string {
+  const env = getEnv();
+  if (!env.openrouterBaseUrl) {
+    throw new ProviderCallError(
+      'capability_missing',
+      400,
+      'OPENROUTER_BASE_URL tidak valid. Provider OpenRouter dinonaktifkan fail-closed.',
+      false
+    );
+  }
+  return env.openrouterBaseUrl;
+}
+
+function getOpenRouterChatUrl(): string {
+  return `${getOpenRouterBaseUrl()}/chat/completions`;
+}
+
+function getOpenRouterModelsUrl(): string {
+  return `${getOpenRouterBaseUrl()}/models`;
+}
+
+function getOpenRouterSpeechUrl(): string {
+  return `${getOpenRouterBaseUrl()}/audio/speech`;
+}
 
 interface OpenRouterResponseBody {
   choices?: Array<{
@@ -86,9 +115,31 @@ function extractCauseCode(err: unknown): string | undefined {
 }
 
 export function isLikelyReasoningModel(model: string): boolean {
-  return /nemotron-3|nemotron.*ultra|deepseek-r1|deepseek.*reason|qwq|thinking|reasoning|\bo[134](?:-|$)|gpt-5|gemini-2\.5|gemini-[34]/i.test(
+  return /nemotron-3|nemotron.*ultra|deepseek-r1|deepseek.*reason|qwq|thinking|reasoning|muse-ember|\bo[134](?:-|$)|gpt-5|gemini-2\.5|gemini-[34]/i.test(
     model
   );
+}
+
+/**
+ * Tentukan reasoning effort yang dikirim ke OpenRouter.
+ * Sumber utama: katalog live (reasoning.mandatory / default_enabled /
+ * supported_efforts). Model yang mikirnya wajib / nyala bawaan direm ke
+ * effort terendah yang didukung (utamakan 'low'), supaya token tidak habis
+ * buat mikir sebelum jawaban keluar. Katalog bilang mikir mati bawaan =
+ * jangan kirim apa-apa. Tanpa data katalog: fallback pola nama.
+ */
+export function resolveOpenRouterReasoningEffort(model: string): string | undefined {
+  const catalog = getCatalogModelReasoning('openrouter', model);
+  if (catalog) {
+    if (!catalog.mandatory && !catalog.defaultEnabled) return undefined;
+    const supported = (catalog.supportedEfforts ?? []).map((e) => e.toLowerCase());
+    if (supported.length === 0) return 'low';
+    const preference = catalog.mandatory
+      ? ['low', 'minimal', 'medium', 'high']
+      : ['none', 'low', 'minimal', 'medium', 'high'];
+    return preference.find((e) => supported.includes(e)) ?? supported[0];
+  }
+  return isLikelyReasoningModel(model) ? 'low' : undefined;
 }
 
 function mapOpenRouterHttpError(
@@ -313,8 +364,9 @@ export async function callOpenRouterChat(
     payload.response_format = { type: 'json_object' };
   }
 
-  if (isLikelyReasoningModel(model)) {
-    payload.reasoning = { effort: 'low' };
+  const reasoningEffort = resolveOpenRouterReasoningEffort(model);
+  if (reasoningEffort) {
+    payload.reasoning = { effort: reasoningEffort };
   }
 
   if (req.signal?.aborted) {
@@ -329,7 +381,7 @@ export async function callOpenRouterChat(
   try {
     const degradedParams: string[] = [];
     for (let compatAttempt = 0; compatAttempt < 3; compatAttempt += 1) {
-      const res = await fetchFn(OPENROUTER_CHAT_URL, {
+      const res = await fetchFn(getOpenRouterChatUrl(), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -717,7 +769,7 @@ export async function callOpenRouterTts(
       speechBody.instructions = params.instructions.trim();
     }
 
-    const speechRes = await fetchFn(OPENROUTER_SPEECH_URL, {
+    const speechRes = await fetchFn(getOpenRouterSpeechUrl(), {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -852,7 +904,7 @@ export async function callOpenRouterTts(
       ],
     };
 
-    const chatRes = await fetchFn(OPENROUTER_CHAT_URL, {
+    const chatRes = await fetchFn(getOpenRouterChatUrl(), {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -969,9 +1021,30 @@ export async function callOpenRouterTts(
   }
 }
 
+/** Hasil Tes Koneksi OpenRouter terakhir di proses server ini. */
+let lastOpenRouterTest: { ok: boolean; model: string; at: string; message: string } | undefined;
+
+export function recordOpenRouterTestResult(result: {
+  ok: boolean;
+  model: string;
+  message: string;
+}): void {
+  lastOpenRouterTest = { ...result, at: new Date().toISOString() };
+}
+
+export function getLastOpenRouterTest():
+  | { ok: boolean; model: string; at: string; message: string }
+  | undefined {
+  return lastOpenRouterTest;
+}
+
+export function clearOpenRouterTestForTests(): void {
+  lastOpenRouterTest = undefined;
+}
+
 export const openrouterProvider: LLMProvider = {
   id: 'openrouter',
-  name: 'OpenRouter (Belum Teruji)',
+  name: 'OpenRouter',
   capabilities: {
     // Kemampuan bergantung model pada OpenRouter; penanda konservatif agar user melakukan Tes agent
     jsonSchema: true,
@@ -980,12 +1053,26 @@ export const openrouterProvider: LLMProvider = {
     video: false,
     image: true,
   },
-  isAvailable: () => getEnv().openrouterApiKey.length > 0,
-  isTested: () => false,
-  statusNote: () =>
-    openrouterProvider.isAvailable()
-      ? 'Kunci terdeteksi, namun adapter OpenRouter ditandai belum teruji & kemampuan bergantung model.'
-      : 'OPENROUTER_API_KEY belum tersedia di environment server (nonaktif & belum teruji).',
+  isAvailable: () => {
+    const env = getEnv();
+    return env.openrouterApiKey.length > 0 && env.openrouterBaseUrl.length > 0;
+  },
+  isTested: () => lastOpenRouterTest?.ok === true,
+  statusNote: () => {
+    const env = getEnv();
+    if (env.openrouterApiKey.length === 0) {
+      return 'OPENROUTER_API_KEY belum tersedia di environment server (nonaktif).';
+    }
+    if (env.openrouterBaseUrl.length === 0) {
+      return 'OPENROUTER_BASE_URL tidak valid (hanya https://openrouter.ai/api/v1, http://127.0.0.1:8787/v1, http://localhost:8787/v1 diizinkan). Provider dinonaktifkan fail-closed.';
+    }
+    const testNote = lastOpenRouterTest
+      ? lastOpenRouterTest.ok
+        ? `Tes Koneksi terakhir berhasil (${lastOpenRouterTest.model}).`
+        : `Tes Koneksi terakhir gagal (${lastOpenRouterTest.model}): ${lastOpenRouterTest.message}`
+      : 'Belum pernah Tes Koneksi di server ini — klik Tes Koneksi untuk membuktikan.';
+    return `Kunci terdeteksi, base URL: ${env.openrouterBaseUrl}. Kemampuan bergantung model. ${testNote}`;
+  },
 
   async generate(req: LLMRequest, model: string): Promise<LLMResponse> {
     return callOpenRouterChat(req, model);
@@ -1003,30 +1090,59 @@ export const openrouterProvider: LLMProvider = {
     }
 
     const start = Date.now();
-    const res = await this.generate(
-      {
-        system: 'Balas singkat.',
-        messages: [{ role: 'user', content: 'Balas dengan satu kata: OK' }],
-        schemaId: 'orchestrator',
-        jsonMode: 'prompt_only',
-        temperature: null,
-        maxTokens: 128,
-        useSearch: false,
-        timeoutMs: 20_000,
-      },
-      model
-    );
+    try {
+      const res = await this.generate(
+        {
+          system: 'Balas singkat.',
+          messages: [{ role: 'user', content: 'Balas dengan satu kata: OK' }],
+          schemaId: 'orchestrator',
+          jsonMode: 'prompt_only',
+          temperature: null,
+          // Model reasoning mikir dulu sebelum jawab; 128 token habis buat
+          // mikir dan jawaban kosong. 1024 + reasoning effort low (otomatis
+          // dari deteksi katalog/nama) memberi ruang yang cukup.
+          maxTokens: 1024,
+          useSearch: false,
+          timeoutMs: 30_000,
+        },
+        model
+      );
 
-    return {
-      latencyMs: Date.now() - start,
-      message: `Koneksi OpenRouter (${model}) merespons: "${(res.text ?? '').trim().slice(0, 30)}".`,
-    };
+      const answer = (res.text ?? '').trim();
+      if (!answer) {
+        throw new ProviderCallError(
+          'output_truncated',
+          502,
+          `Model ${model} merespons kosong${res.truncated ? ' (token habis, kemungkinan buat reasoning)' : ''}. Coba model lain atau naikkan Max Tokens.`,
+          false
+        );
+      }
+
+      const message = `Tes Koneksi berhasil — model ${model} merespons: "${answer.slice(0, 30)}".`;
+      recordOpenRouterTestResult({ ok: true, model, message });
+      return { latencyMs: Date.now() - start, message };
+    } catch (err) {
+      recordOpenRouterTestResult({
+        ok: false,
+        model,
+        message: err instanceof Error ? err.message : 'Tes Koneksi gagal.',
+      });
+      throw err;
+    }
   },
 };
 
 export async function fetchOpenRouterModels(
   fetchFn: typeof fetch = fetch
 ): Promise<ProviderModelsResponse> {
+  if (isProviderDisabled('openrouter')) {
+    throw new ProviderCallError(
+      'capability_missing',
+      400,
+      'OpenRouter diputus dari app. Klik Sambungkan ulang di layar Koneksi untuk menghidupkannya lagi.',
+      false
+    );
+  }
   const apiKey = getEnv().openrouterApiKey;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
@@ -1037,7 +1153,7 @@ export async function fetchOpenRouterModels(
       headers.Authorization = `Bearer ${apiKey}`;
     }
 
-    const res = await fetchFn(OPENROUTER_MODELS_URL, {
+    const res = await fetchFn(getOpenRouterModelsUrl(), {
       method: 'GET',
       headers,
       signal: controller.signal,
@@ -1059,7 +1175,12 @@ export async function fetchOpenRouterModels(
         name?: unknown;
         context_length?: unknown;
         supported_parameters?: unknown;
-        pricing?: { prompt?: unknown; completion?: unknown };
+        reasoning?: {
+          mandatory?: unknown;
+          default_enabled?: unknown;
+          supported_efforts?: unknown;
+        };
+        pricing?: { prompt?: unknown; completion?: unknown; web_search?: unknown };
         architecture?: { input_modalities?: unknown; output_modalities?: unknown };
       }>;
     };
@@ -1118,15 +1239,47 @@ export async function fetchOpenRouterModels(
       const supportsStructuredOutput = supportedParams
         ? supportedParams.includes('structured_outputs') || supportedParams.includes('response_format')
         : undefined;
+      // Per model: katalog menyatakan tools/tool_choice atau harga
+      // web_search = didukung; supported_parameters ada tanpa keduanya
+      // = tidak didukung; tanpa data katalog = belum diketahui.
+      const hasWebSearchPrice =
+        item.pricing?.web_search !== undefined &&
+        item.pricing?.web_search !== null &&
+        String(item.pricing.web_search).trim() !== '';
+      const supportsWebSearch = hasWebSearchPrice ||
+        (supportedParams !== undefined &&
+          (supportedParams.includes('tools') || supportedParams.includes('tool_choice')))
+        ? true
+        : supportedParams !== undefined
+          ? false
+          : undefined;
+
+      const reasoningMandatory =
+        typeof item.reasoning?.mandatory === 'boolean' ? item.reasoning.mandatory : undefined;
+      const reasoningDefaultEnabled =
+        typeof item.reasoning?.default_enabled === 'boolean'
+          ? item.reasoning.default_enabled
+          : undefined;
+      const supportedReasoningEfforts = Array.isArray(item.reasoning?.supported_efforts)
+        ? item.reasoning.supported_efforts.filter(
+            (e): e is string => typeof e === 'string' && e.trim().length > 0
+          )
+        : undefined;
 
       models.push({
         id,
         name: typeof item.name === 'string' ? item.name.trim() : undefined,
         isFree,
+        ...(reasoningMandatory !== undefined ? { reasoningMandatory } : {}),
+        ...(reasoningDefaultEnabled !== undefined ? { reasoningDefaultEnabled } : {}),
+        ...(supportedReasoningEfforts && supportedReasoningEfforts.length > 0
+          ? { supportedReasoningEfforts }
+          : {}),
         ...(contextLength !== undefined ? { contextLength } : {}),
         ...(inputMods && inputMods.length > 0 ? { inputModalities: inputMods } : {}),
         ...(outputMods && outputMods.length > 0 ? { outputModalities: outputMods } : {}),
         ...(supportsStructuredOutput !== undefined ? { supportsStructuredOutput } : {}),
+        ...(supportsWebSearch !== undefined ? { supportsWebSearch } : {}),
         ...(parsePricePerMillion(item.pricing?.prompt) !== undefined
           ? { promptPricePerMillion: parsePricePerMillion(item.pricing?.prompt) }
           : {}),
@@ -1144,6 +1297,32 @@ export async function fetchOpenRouterModels(
     recordCatalogFreeModels(
       'openrouter',
       models.filter((m) => m.isFree).map((m) => m.id)
+    );
+    recordCatalogModelSearchSupport(
+      'openrouter',
+      models
+        .filter((m) => m.supportsWebSearch !== undefined)
+        .map((m) => [m.id, m.supportsWebSearch as boolean] as const)
+    );
+    recordCatalogModelReasoning(
+      'openrouter',
+      models
+        .filter(
+          (m) => m.reasoningMandatory !== undefined || m.reasoningDefaultEnabled !== undefined
+        )
+        .map(
+          (m) =>
+            [
+              m.id,
+              {
+                mandatory: m.reasoningMandatory === true,
+                defaultEnabled: m.reasoningDefaultEnabled === true,
+                ...(m.supportedReasoningEfforts
+                  ? { supportedEfforts: m.supportedReasoningEfforts }
+                  : {}),
+              },
+            ] as const
+        )
     );
 
     return {

@@ -8,14 +8,17 @@ import {
   Globe,
   Info,
   Pencil,
+  Plus,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
-import { CERTAINTY_LEVELS, KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
-import type { CertaintyLevel, KnowledgeBlock } from '../../../shared/schemas';
+import { CERTAINTY_LEVELS, KNOWLEDGE_GROUPS, KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
+import type { CertaintyLevel, KnowledgeBlock, KnowledgeGroup } from '../../../shared/schemas';
 import { label } from '../../config/labels';
 import { buildKnowledgeTransparencyReport } from '../../knowledge/transparency';
 import { useStore } from '../../state/store';
 import { Card } from '../components/Card';
+import { TechDetails } from '../components/TechDetails';
 import { StatusBadge } from '../components/StatusBadge';
 
 function daysSince(isoDate: string): number {
@@ -38,8 +41,71 @@ export const Knowledge: React.FC<KnowledgeProps> = ({ initialEditingId }) => {
     initialBlock ? { ...initialBlock } : null
   );
   const [editError, setEditError] = useState<string | null>(null);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newGroup, setNewGroup] = useState<KnowledgeGroup>('platformSignals');
+  const [newCertainty, setNewCertainty] = useState<CertaintyLevel>('house_rule');
+  const [newContent, setNewContent] = useState('');
+  const [newNote, setNewNote] = useState('');
+  const [addError, setAddError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const todayStr = new Date().toISOString().slice(0, 10);
+
+  const markAllVerifiedToday = () => {
+    for (const block of state.knowledge) {
+      if (block.verifiedAt !== todayStr) {
+        dispatch({
+          type: 'UPDATE_KNOWLEDGE_BLOCK',
+          id: block.id,
+          patch: { verifiedAt: todayStr },
+        });
+      }
+    }
+  };
+
+  const allVerifiedToday = state.knowledge.length > 0 &&
+    state.knowledge.every((b) => b.verifiedAt === todayStr);
+
+  const addBlock = () => {
+    const title = newTitle.trim();
+    const content = newContent.trim();
+    if (!title) {
+      setAddError('Judul blok baru tidak boleh kosong.');
+      return;
+    }
+    if (!content) {
+      setAddError('Isi aturan blok baru tidak boleh kosong.');
+      return;
+    }
+    dispatch({
+      type: 'ADD_KNOWLEDGE_BLOCK',
+      block: {
+        id: `custom-${Date.now()}`,
+        group: newGroup,
+        title,
+        content,
+        verifiedAt: todayStr,
+        certainty: newCertainty,
+        ...(newNote.trim() ? { note: newNote.trim() } : {}),
+      },
+    });
+    setNewTitle('');
+    setNewContent('');
+    setNewNote('');
+    setAddError(null);
+    setShowAddForm(false);
+  };
+
+  const deleteBlock = (id: string) => {
+    dispatch({ type: 'DELETE_KNOWLEDGE_BLOCK', id });
+    setConfirmDeleteId(null);
+    if (editingId === id) {
+      setEditingId(null);
+      setDraft(null);
+      setEditError(null);
+    }
+  };
 
   const startEdit = (block: KnowledgeBlock) => {
     setEditingId(block.id);
@@ -99,6 +165,157 @@ export const Knowledge: React.FC<KnowledgeProps> = ({ initialEditingId }) => {
 
   return (
     <div className="space-y-6">
+      <p role="status" className="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-2.5 text-xs text-slate-300">
+        Status: <strong>{state.knowledge.length} blok pengetahuan · {staleCount} perlu ditinjau ulang</strong>
+      </p>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setShowAddForm((v) => !v)}
+          aria-expanded={showAddForm}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+        >
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{showAddForm ? 'Tutup form blok baru' : 'Tambah blok baru'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={markAllVerifiedToday}
+          disabled={allVerifiedToday}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          <CalendarCheck className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Tandai semua terverifikasi hari ini</span>
+        </button>
+      </div>
+
+      {showAddForm && (
+        <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h3 className="text-sm font-semibold text-slate-100">Blok pengetahuan baru</h3>
+          <div className="grid gap-3 md:grid-cols-3">
+            <div className="md:col-span-1">
+              <label htmlFor="kb-new-title" className="block text-xs text-slate-300 mb-1">
+                Judul
+              </label>
+              <input
+                id="kb-new-title"
+                type="text"
+                maxLength={200}
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="Mis. Aturan hook Shorts drama"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label htmlFor="kb-new-group" className="block text-xs text-slate-300 mb-1">
+                Kelompok
+              </label>
+              <select
+                id="kb-new-group"
+                value={newGroup}
+                onChange={(e) => setNewGroup(e.target.value as KnowledgeGroup)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+              >
+                {KNOWLEDGE_GROUPS.map((g) => (
+                  <option key={g} value={g}>
+                    {label(g)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="kb-new-certainty" className="block text-xs text-slate-300 mb-1">
+                Tingkat Kepastian
+              </label>
+              <select
+                id="kb-new-certainty"
+                value={newCertainty}
+                onChange={(e) => setNewCertainty(e.target.value as CertaintyLevel)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+              >
+                {CERTAINTY_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {label(lvl)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label htmlFor="kb-new-content" className="block text-xs text-slate-300 mb-1">
+              Isi Aturan
+            </label>
+            <textarea
+              id="kb-new-content"
+              rows={4}
+              maxLength={4000}
+              value={newContent}
+              onChange={(e) => setNewContent(e.target.value)}
+              placeholder="Tulis aturan yang harus dibaca AI..."
+              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs leading-relaxed text-slate-100"
+            />
+          </div>
+          <div>
+            <label htmlFor="kb-new-note" className="block text-xs text-slate-300 mb-1">
+              Catatan Tambahan (Opsional)
+            </label>
+            <input
+              id="kb-new-note"
+              type="text"
+              maxLength={1000}
+              value={newNote}
+              onChange={(e) => setNewNote(e.target.value)}
+              placeholder="Sumber atau konteks aturan ini"
+              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+            />
+          </div>
+          <p className="text-[11px] text-slate-400">
+            Tanggal verifikasi blok baru: {todayStr} (hari ini).
+          </p>
+          {addError && (
+            <div role="alert" className="rounded-lg border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+              {addError}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowAddForm(false);
+                setAddError(null);
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              onClick={addBlock}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Simpan blok baru</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tab ini buat apa */}
+      <div className="rounded-xl border border-sky-500/30 bg-sky-950/40 px-4 py-3.5 text-xs leading-relaxed text-sky-100">
+        <p className="text-sm font-semibold text-sky-50">Tab ini buat apa?</p>
+        <p className="mt-1">
+          Di sini tersimpan aturan-aturan yang dibaca AI waktu bikin video —
+          misalnya aturan platform dan cara menilai niche. Aturan yang sudah lama
+          tidak dicek ditandai &ldquo;perlu ditinjau ulang&rdquo;.
+        </p>
+        <p className="mt-2">
+          <strong>Tombol utama di tiap aturan: &ldquo;Tandai Terverifikasi Hari
+          Ini&rdquo;</strong> — tekan itu kalau kamu sudah cek dan aturannya masih
+          benar.
+        </p>
+      </div>
       {staleCount > 0 && (
         <div
           role="alert"
@@ -112,6 +329,7 @@ export const Knowledge: React.FC<KnowledgeProps> = ({ initialEditingId }) => {
         </div>
       )}
 
+      <TechDetails summary="Lihat detail teknis">
       <Card
         title="Transparansi Pengetahuan"
         description="Asal data aktual yang dibaca oleh setiap agent—termasuk ringkasan laporan industri lokal, status pencarian web server, dan keterbatasan integrasi eksternal."
@@ -251,6 +469,7 @@ export const Knowledge: React.FC<KnowledgeProps> = ({ initialEditingId }) => {
           </div>
         </div>
       </Card>
+      </TechDetails>
 
       <Card
         title={`Basis Pengetahuan Agent (${state.knowledge.length} Blok)`}
@@ -309,6 +528,34 @@ export const Knowledge: React.FC<KnowledgeProps> = ({ initialEditingId }) => {
                         <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Edit</span>
                       </button>
+                      {confirmDeleteId === block.id ? (
+                        <span className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => deleteBlock(block.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-xs font-medium text-rose-100 hover:bg-rose-500/30"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Yakin hapus?</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                          >
+                            Batal
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(block.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-950/50 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-900/50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Hapus</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -427,16 +674,18 @@ export const Knowledge: React.FC<KnowledgeProps> = ({ initialEditingId }) => {
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-1.5">
-                    <p className="text-xs leading-relaxed text-slate-200 whitespace-pre-line">
-                      {block.content}
-                    </p>
-                    {block.note && (
-                      <p className="text-[11px] italic text-slate-400">
-                        Catatan: {block.note}
+                  <TechDetails summary="Lihat isi blok">
+                    <div className="space-y-1.5">
+                      <p className="text-xs leading-relaxed text-slate-200 whitespace-pre-line">
+                        {block.content}
                       </p>
-                    )}
-                  </div>
+                      {block.note && (
+                        <p className="text-[11px] italic text-slate-400">
+                          Catatan: {block.note}
+                        </p>
+                      )}
+                    </div>
+                  </TechDetails>
                 )}
               </div>
             );

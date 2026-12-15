@@ -196,6 +196,13 @@ export async function saveAsset(
       tx.onabort = () => reject(tx.error ?? new Error('Transaksi IndexedDB dibatalkan.'));
     });
     return record;
+  } catch (err) {
+    if (err && typeof err === 'object' && (err as { name?: string }).name === 'QuotaExceededError') {
+      throw new Error(
+        'Kuota penyimpanan browser (IndexedDB) penuh; file belum tersimpan. Hapus aset/data lokal yang tidak perlu, lalu coba lagi.'
+      );
+    }
+    throw err;
   } finally {
     db.close();
   }
@@ -304,5 +311,42 @@ export function revokeAssetObjectUrl(url: string | undefined | null): void {
     URL.revokeObjectURL(url);
   } catch {
     // Abaikan jika URL sudah dicabut
+  }
+}
+
+/** Jumlah seluruh aset IndexedDB; dipakai memverifikasi Hapus Semua Data Lokal. */
+export async function countAllAssets(customIdb?: IDBFactory): Promise<number> {
+  const db = await openAssetDatabase(customIdb);
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      const tx = db.transaction(ASSET_STORE_NAME, 'readonly');
+      const req = tx.objectStore(ASSET_STORE_NAME).count();
+      req.onsuccess = () => resolve(req.result ?? 0);
+      req.onerror = () => reject(req.error ?? new Error('Gagal menghitung aset IndexedDB.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/** Semua aset IndexedDB (untuk ekspor cadangan terbatas). */
+export async function listAllAssets(
+  customIdb?: IDBFactory
+): Promise<StoredMediaAsset[]> {
+  const db = await openAssetDatabase(customIdb);
+  try {
+    return await new Promise<StoredMediaAsset[]>((resolve, reject) => {
+      const tx = db.transaction(ASSET_STORE_NAME, 'readonly');
+      const req = tx.objectStore(ASSET_STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const rows = (req.result as StoredMediaAsset[] | undefined) ?? [];
+        rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        resolve(rows);
+      };
+      req.onerror = () =>
+        reject(req.error ?? new Error('Gagal memuat semua aset dari IndexedDB.'));
+    });
+  } finally {
+    db.close();
   }
 }

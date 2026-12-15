@@ -118,6 +118,85 @@ export const QcReportSchema = z.object({
 });
 export type QcReport = z.infer<typeof QcReportSchema>;
 
+
+export function hasValidMusicLicenseProof(assetSource?: string | null): boolean {
+  const source = (assetSource ?? '').trim();
+  const lower = source.toLowerCase();
+  const id = source.match(/\bID:\s*([^|]+)/i)?.[1]?.trim() ?? '';
+  const downloaded =
+    source.match(/\b(?:Downloaded|Dibuat|Generated):\s*(\d{4}-\d{2}-\d{2})\b/i)?.[1] ?? '';
+  const hasRealId = id.length >= 3 && !/^(yal-|placeholder|contoh|dummy|test)/i.test(id);
+  const hasDate = downloaded.length === 10 && !Number.isNaN(Date.parse(downloaded));
+  const youtubeLibrary =
+    lower.includes('youtube audio library') &&
+    lower.includes('attribution not required') &&
+    hasRealId &&
+    hasDate;
+  const credit = source.match(/credit(?: cc-by)?:\s*([^|]+)/i)?.[1]?.trim() ?? '';
+  const ccBy = lower.includes('cc-by') && credit.length >= 3 && hasDate;
+  // Musik yang benar-benar dibuat lewat ElevenLabs: sumbernya tercatat
+  // beserta ID aset hasil generate + tanggal pembuatan. Prompt rencana
+  // produksi saja ("Musik ElevenLabs: <prompt>") BUKAN bukti dan tetap gagal.
+  const elevenLabs = lower.includes('elevenlabs') && hasRealId && hasDate;
+  // File musik yang diunggah user sendiri beserta pernyataan hak milik
+  // pengunggah (dicentang di UI saat unggah) + ID aset + tanggal unggah.
+  // Pernyataan sepihak tanpa ID/tanggal tetap gagal.
+  const ownMusic =
+    lower.includes('musik sendiri') &&
+    lower.includes('hak milik pengunggah') &&
+    hasRealId &&
+    hasDate;
+  return youtubeLibrary || ccBy || elevenLabs || ownMusic;
+}
+
+/**
+ * Catatan sumber jujur untuk musik yang selesai dibuat lewat API ElevenLabs.
+ * Distempel ke assetSource klip musik saat audio hasil generate terpasang,
+ * agar lolos bukti lisensi dan kreditnya masuk metadata upload. Model
+ * berasal dari Pengaturan Model (tidak di-hardcode di sini).
+ */
+export function formatElevenLabsMusicLicenseAssetSource(params: {
+  assetId: string;
+  model?: string | null;
+  generatedAt?: string | null;
+}): string {
+  const clean = (value: string) => value.replace(/[|\r\n]+/g, ' ').trim().slice(0, 200);
+  const datePart = (params.generatedAt ?? '').trim().slice(0, 10);
+  const date =
+    /^\d{4}-\d{2}-\d{2}$/.test(datePart) && !Number.isNaN(Date.parse(datePart))
+      ? datePart
+      : new Date().toISOString().slice(0, 10);
+  const modelPart = params.model?.trim() ? ` | Model: ${clean(params.model)}` : '';
+  return (
+    `Musik ElevenLabs | Sumber: ElevenLabs (dibuat via API ElevenLabs)${modelPart}` +
+    ` | ID: ${clean(params.assetId)} | Downloaded: ${date}` +
+    ' | Credit: Musik dibuat dengan ElevenLabs'
+  ).slice(0, 1000);
+}
+
+/**
+ * Catatan sumber jujur untuk file musik yang diunggah user sendiri beserta
+ * pernyataan hak milik pengunggah (dicentang di UI saat unggah).
+ * Distempel ke assetSource klip musik saat file terpasang, agar lolos bukti
+ * lisensi dan tidak diklaim sebagai musik katalog/ElevenLabs.
+ */
+export function formatOwnMusicLicenseAssetSource(params: {
+  assetId: string;
+  uploadedAt?: string | null;
+}): string {
+  const clean = (value: string) => value.replace(/[|\r\n]+/g, ' ').trim().slice(0, 200);
+  const datePart = (params.uploadedAt ?? '').trim().slice(0, 10);
+  const date =
+    /^\d{4}-\d{2}-\d{2}$/.test(datePart) && !Number.isNaN(Date.parse(datePart))
+      ? datePart
+      : new Date().toISOString().slice(0, 10);
+  return (
+    'Musik sendiri | Sumber: file diunggah user, hak milik pengunggah' +
+    ` | ID: ${clean(params.assetId)} | Dibuat: ${date}` +
+    ' | Credit: Musik milik pengunggah'
+  ).slice(0, 1000);
+}
+
 export function formatQcTimecode(sec: number): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
   const mins = Math.floor(safe / 60);
@@ -534,9 +613,20 @@ export function runRenderedVideoQc(
           (tClip.sourceRef ? voiceClips.find((v) => v.sourceRef === tClip.sourceRef) : undefined) ??
           voiceClips[ti];
         if (!vClip) continue;
-        const startGap = Math.abs(tClip.startSec - vClip.startSec);
-        const durGap = Math.abs(tClip.durationSec - vClip.durationSec);
-        textCumDrift += tClip.startSec - vClip.startSec;
+        // Subtitle satu adegan dapat menaungi >1 dialog: bandingkan ke
+        // rentang gabungan dialog yang tumpang tindih, bukan dialog pertama
+        // saja (itu membuat adegan multi-dialog sah selalu REJECT).
+        const overlappingVoices = voiceClips.filter(
+          (v) =>
+            v.startSec < tClip.startSec + tClip.durationSec &&
+            v.startSec + v.durationSec > tClip.startSec
+        );
+        const spanVoices = overlappingVoices.length > 0 ? overlappingVoices : [vClip];
+        const expectedStart = Math.min(...spanVoices.map((v) => v.startSec));
+        const expectedEnd = Math.max(...spanVoices.map((v) => v.startSec + v.durationSec));
+        const startGap = Math.abs(tClip.startSec - expectedStart);
+        const durGap = Math.abs(tClip.durationSec - (expectedEnd - expectedStart));
+        textCumDrift += tClip.startSec - expectedStart;
         const absTextDrift = Math.abs(textCumDrift);
         if (
           startGap > SYNC_SEGMENT_TOLERANCE_SEC ||
@@ -603,21 +693,13 @@ export function runRenderedVideoQc(
   const musicClips = edl.clips.filter((c) => c.track === 'music');
   const musicItem = QA_FINAL_CHECKLIST.find((item) => item.category === 'music_license');
   for (const musicClip of musicClips) {
-    const assetSource = (musicClip.assetSource ?? '').toLowerCase();
-    const hasValidLicenseProof =
-      assetSource.includes('youtube audio library') ||
-      assetSource.includes('attribution not required') ||
-      assetSource.includes('cc-by') ||
-      assetSource.includes('id:') ||
-      assetSource.includes('license:') ||
-      assetSource.includes('downloaded:');
-    if (!hasValidLicenseProof) {
+    if (!hasValidMusicLicenseProof(musicClip.assetSource)) {
       pushFinding({
         category: 'audio',
         severity: 'high',
         timeSec: musicClip.startSec,
         title: `${musicItem?.title ?? 'Lisensi Musik'} - Bukti Lisensi Tidak Tercatat`,
-        detail: `Klip musik "${musicClip.label || musicClip.id}" mencatat URL generik atau tanpa bukti lisensi YouTube Audio Library (ID/tanggal unduh). Wajib dicatat untuk lolos QA.`,
+        detail: `Klip musik "${musicClip.label || musicClip.id}" tanpa bukti lisensi asli tercatat. Untuk musik katalog YouTube Audio Library: isi ID lagu asli (bukan placeholder YAL-*), URL, dan tanggal unduh asli pada panel Katalog Musik di halaman Rakit Video, lalu simpan bukti lisensinya. Alternatif: CC-BY dengan kredit + tanggal, atau ElevenLabs hasil generate dengan ID + tanggal. Prompt atau URL generik saja tidak cukup untuk lolos QA.`,
         autoFixable: false,
         autoFixAction: 'none',
         clipId: musicClip.id,
@@ -822,31 +904,23 @@ export function evaluateFinalQaBlocking(params: {
   const reasons: string[] = [];
 
   if (params.qcReport) {
-    if (params.qcReport.verdict === 'REJECT') {
-      const highFindings = params.qcReport.findings.filter((f) => f.severity === 'high');
-      if (highFindings.length > 0) {
-        for (const f of highFindings) {
-          reasons.push(f.title);
-        }
-      } else {
-        reasons.push(params.qcReport.summary);
+    // Temuan berat memblokir walau verdict tercatat bukan REJECT (data QC
+    // tidak konsisten tidak boleh meloloskan final).
+    const highFindings = params.qcReport.findings.filter((f) => f.severity === 'high');
+    if (highFindings.length > 0) {
+      for (const f of highFindings) {
+        reasons.push(f.title);
       }
+    } else if (params.qcReport.verdict === 'REJECT') {
+      reasons.push(params.qcReport.summary);
     }
   }
 
   if (params.edl) {
     const musicClips = params.edl.clips.filter((c) => c.track === 'music');
     for (const musicClip of musicClips) {
-      const assetSource = (musicClip.assetSource ?? '').toLowerCase();
-      const hasValidLicenseProof =
-        assetSource.includes('youtube audio library') ||
-        assetSource.includes('attribution not required') ||
-        assetSource.includes('cc-by') ||
-        assetSource.includes('id:') ||
-        assetSource.includes('license:') ||
-        assetSource.includes('downloaded:');
-      if (!hasValidLicenseProof && !reasons.some((r) => r.includes('Lisensi Musik'))) {
-        reasons.push('Lisensi Musik YouTube Audio Library belum tercatat pada klip musik.');
+      if (!hasValidMusicLicenseProof(musicClip.assetSource) && !reasons.some((r) => r.includes('Lisensi Musik'))) {
+        reasons.push('Lisensi Musik belum tercatat pada klip musik: lengkapi ID lagu asli (bukan placeholder YAL-*), URL, dan tanggal unduh asli pada panel Katalog Musik di halaman Rakit Video (atau bukti CC-BY/ElevenLabs hasil generate).');
       }
     }
     if (!params.edl.aiLabelConfirmed && !reasons.some((r) => r.includes('Label AI'))) {
@@ -867,6 +941,135 @@ export function evaluateFinalQaBlocking(params: {
     verdict,
     reasons: Array.from(new Set(reasons)),
   };
+}
+
+export interface ExportGateResult {
+  /** Export final terblokir bila ada alasan apa pun. */
+  finalBlocked: boolean;
+  reasons: string[];
+  /** Draft berlabel boleh diunduh selama file render ada (bukan untuk publikasi). */
+  draftAllowed: boolean;
+}
+
+/**
+ * Gerbang export MP4 final. Final diblokir bila: belum ada render/QC/EDL,
+ * QC REJECT/temuan berat (termasuk checklist QA final), Shorts QA gagal
+ * atau belum dicek untuk target Shorts/TikTok, render basi (EDL/proyek
+ * berubah setelah render), aset visual belum terpasang/ada celah timeline
+ * (slate), aset tertaut hilang dari IndexedDB atau jenisnya salah, audio
+ * voice/musik/SFX belum terpasang atau mute/volume 0 (senyap walau track
+ * lain terdengar), level audio render senyap/belum terverifikasi, atau
+ * audio mock. Unduhan draft tetap tersedia berlabel selama file render ada.
+ */
+export function evaluateExportGate(params: {
+  hasRenderedVideo: boolean;
+  renderStale?: boolean;
+  qcReport?: QcReport | null;
+  edl?: EdlProject | null;
+  shortsQaStatus?: 'pass' | 'fail' | null;
+  isShortFormTarget?: boolean;
+  /** Aset yang benar-benar ada di IndexedDB proyek ini; bila diberikan,
+   *  assetId yang tidak ditemukan/jenisnya salah = aset hilang. */
+  availableAssets?: readonly { id: string; kind?: string }[] | null;
+}): ExportGateResult {
+  const reasons: string[] = [];
+  if (!params.hasRenderedVideo) reasons.push('Video belum dirender.');
+  if (!params.qcReport) reasons.push('Laporan QC render belum tersedia.');
+  if (!params.edl) reasons.push('EDL proyek belum tersedia, final tidak bisa diverifikasi.');
+  reasons.push(...evaluateFinalQaBlocking({ qcReport: params.qcReport, edl: params.edl }).reasons);
+  if (params.isShortFormTarget && params.shortsQaStatus === 'fail') {
+    reasons.push('Shorts QA gagal untuk target Shorts/TikTok.');
+  } else if (params.isShortFormTarget && params.shortsQaStatus !== 'pass') {
+    reasons.push('Shorts QA belum dicek untuk target Shorts/TikTok.');
+  }
+  if (params.renderStale) reasons.push('Render basi: EDL berubah setelah render terakhir, render ulang wajib.');
+  const edl = params.edl;
+  if (edl) {
+    const visualClips = edl.clips.filter((c) => c.track === 'video' || c.track === 'image');
+    const slateClips = visualClips.filter((c) => !c.assetId);
+    if (visualClips.length === 0) {
+      reasons.push('Aset visual belum terpasang: tidak ada klip visual di timeline (slate).');
+    } else if (slateClips.length > 0) {
+      reasons.push(`Aset visual belum terpasang pada ${slateClips.length} klip (slate/placeholder).`);
+    } else if (edl.totalDurationSec > 0) {
+      // Celah timeline tanpa klip visual dirender sebagai slate netral.
+      const intervals = visualClips
+        .map((c) => [Math.max(0, c.startSec), Math.min(edl.totalDurationSec, c.startSec + c.durationSec)] as const)
+        .filter(([a, b]) => b > a)
+        .sort((a, b) => a[0] - b[0]);
+      let coveredUntil = 0;
+      let hasGap = intervals.length === 0;
+      for (const [start, end] of intervals) {
+        if (start > coveredUntil + 0.05) hasGap = true;
+        coveredUntil = Math.max(coveredUntil, end);
+      }
+      if (coveredUntil < edl.totalDurationSec - 0.05) hasGap = true;
+      if (hasGap) {
+        reasons.push('Ada celah timeline tanpa klip visual yang dirender sebagai slate.');
+      }
+    }
+    const audioClips = edl.clips.filter(
+      (c) => c.track === 'voice' || c.track === 'music' || c.track === 'sfx'
+    );
+    if (audioClips.some((c) => c.track === 'voice' && !c.assetId)) {
+      reasons.push('Audio narasi belum terpasang pada sebagian klip voice (hasil senyap).');
+    }
+    if (audioClips.some((c) => c.track === 'music' && !c.assetId)) {
+      reasons.push('File musik belum terpasang pada klip musik (hasil senyap).');
+    }
+    if (audioClips.some((c) => c.track === 'sfx' && !c.assetId)) {
+      reasons.push('File SFX belum terpasang pada klip SFX (hasil senyap).');
+    }
+    // Mute/volume 0 pada klip atau track audio = senyap, walau musik/track
+    // lain membuat level rata-rata render tetap terdengar.
+    const silentAudio = audioClips.some((c) => {
+      const trackLevel = edl.trackAudio?.[c.track];
+      return (
+        c.audio?.muted === true ||
+        c.audio?.volume === 0 ||
+        trackLevel?.muted === true ||
+        trackLevel?.volume === 0
+      );
+    });
+    if (silentAudio) {
+      reasons.push('Sebagian audio voice/musik/SFX mute atau volume 0 (hasil senyap).');
+    }
+    if (params.availableAssets) {
+      const byId = new Map(params.availableAssets.map((a) => [a.id, a]));
+      const missing = edl.clips.filter((c) => {
+        if (!c.assetId) return false;
+        const asset = byId.get(c.assetId);
+        if (!asset) return true;
+        if (c.track === 'video' || c.track === 'image') {
+          return asset.kind !== 'video' && asset.kind !== 'image';
+        }
+        if (c.track === 'voice' || c.track === 'music' || c.track === 'sfx') {
+          return asset.kind !== 'audio';
+        }
+        return false;
+      });
+      if (missing.length > 0) {
+        reasons.push(
+          `Aset hilang dari IndexedDB proyek ini atau jenisnya salah pada ${missing.length} klip (${missing
+            .map((c) => c.label || c.id)
+            .join(', ')}); render memakai slate/senyap untuk klip itu.`
+        );
+      }
+    }
+    if (hasMockTtsInEdl(edl)) {
+      reasons.push('Audio narasi masih mock [SIMULASI MOCK], bukan suara asli.');
+    }
+  }
+  const qc = params.qcReport;
+  if (qc && !qc.metrics.hasAudioStream) {
+    reasons.push('Audio hasil render senyap/tidak ada.');
+  } else if (qc && qc.metrics.meanVolumeDb === null) {
+    reasons.push('Level audio hasil render belum terverifikasi (senyap tidak bisa disingkirkan).');
+  } else if (qc && qc.metrics.meanVolumeDb !== null && qc.metrics.meanVolumeDb <= SILENT_MEAN_DB_THRESHOLD) {
+    reasons.push('Audio hasil render senyap/tidak ada.');
+  }
+  const unique = Array.from(new Set(reasons));
+  return { finalBlocked: unique.length > 0, reasons: unique, draftAllowed: params.hasRenderedVideo };
 }
 
 /**

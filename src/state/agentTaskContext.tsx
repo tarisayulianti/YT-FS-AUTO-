@@ -5,12 +5,21 @@ import type {
   StyleAnalyzeResponse,
 } from '../../shared/api';
 import type { AgentResult, StyleProfile, StyleReference } from '../../shared/schemas';
+import type { AuditVideoItem } from '../../shared/agentInputs';
 import { analyzeStyle, runAgent } from '../api/client';
 import {
   attachWindowFocusStatusRefresh,
   checkConfigAgainstServerPolicy,
 } from './modelPolicyGuard';
-import { type ScreenId, useStore } from './store';
+import { currentProfileLabel, type ScreenId, useStore } from './store';
+import {
+  analystGateViolation,
+  styleAnalystGateViolation,
+  type AnalystGateFacts,
+  type AnalystOutput,
+  type StyleAnalystOutput,
+} from '../../shared/agentSchemas';
+import { PROVIDER_CAPABILITIES } from '../../shared/constants';
 
 export type AgentTaskKind = 'ideas' | 'audit' | 'analytics' | 'style_analysis';
 
@@ -91,7 +100,9 @@ export interface AgentTaskContextValue {
 const AgentTaskContext = createContext<AgentTaskContextValue | null>(null);
 
 export const AgentTaskProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { dispatch } = useStore();
+  const { state, dispatch } = useStore();
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const [tasks, setTasks] = useState<Record<AgentTaskKind, AgentTaskState>>(createInitialTasks);
 
   const controllersRef = useRef<Partial<Record<AgentTaskKind, AbortController>>>({});
@@ -139,6 +150,9 @@ export const AgentTaskProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const controller = new AbortController();
       controllersRef.current[kind] = controller;
       const token = ++runTokenRef.current[kind];
+      // Label pemilik dicatat saat tugas dimulai, bukan saat selesai
+      // (user bisa ganti profil di tengah jalan).
+      const ownerLabel = currentProfileLabel(stateRef.current);
 
       setTasks((prev) => ({
         ...prev,
@@ -177,7 +191,33 @@ export const AgentTaskProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (controller.signal.aborted) {
           throw new DOMException(TASK_META[kind].cancelMsg, 'AbortError');
         }
-        onSuccess(result);
+        // Lapis kedua di klien: gerbang audit Analis yang sama dengan
+        // server (bukti angka, hierarki, ambang, anti karangan,
+        // kesimpulan konsisten) sebelum hasil disimpan.
+        if (kind === 'analytics') {
+          const analystInput = (payload.input ?? {}) as {
+            metricsText?: string;
+            targetPlatform?: string;
+            period?: string;
+            houseThresholds?: AnalystGateFacts['houseThresholds'];
+          };
+          const analystViolation = analystGateViolation(
+            result.output as AnalystOutput,
+            {
+              metricsText: analystInput.metricsText,
+              targetPlatform: analystInput.targetPlatform,
+              period: analystInput.period,
+              houseThresholds: analystInput.houseThresholds,
+              isMockSimulation: result.isMock,
+            }
+          );
+          if (analystViolation) {
+            throw new Error(
+              `Analis Performa gagal: ${analystViolation} Jalankan ulang analisis performa.`
+            );
+          }
+        }
+        onSuccess({ ...result, profileLabel: result.profileLabel ?? ownerLabel });
         if (runTokenRef.current[kind] === token) {
           setTasks((prev) => ({
             ...prev,
@@ -236,7 +276,16 @@ export const AgentTaskProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const startAuditTask = useCallback(
     (payload: AgentRunRequest) =>
       runStandardAgentTask('audit', payload, (result) => {
-        dispatch({ type: 'SET_LAST_AUDIT', result });
+        // Daftar video yang diaudit ikut disimpan ke riwayat agar hasil
+        // audit lama tidak tertimpa tanpa jejak (audit D item 6).
+        const input = (payload.input ?? {}) as { videos?: AuditVideoItem[] };
+        dispatch({
+          type: 'SET_LAST_AUDIT',
+          result,
+          ...(Array.isArray(input.videos) && input.videos.length > 0
+            ? { videos: input.videos }
+            : {}),
+        });
       }),
     [dispatch, runStandardAgentTask]
   );
@@ -267,6 +316,7 @@ export const AgentTaskProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const controller = new AbortController();
       controllersRef.current[kind] = controller;
       const token = ++runTokenRef.current[kind];
+      const ownerLabel = currentProfileLabel(stateRef.current);
       const refId = params.newReference.id;
 
       setTasks((prev) => ({
@@ -304,15 +354,70 @@ export const AgentTaskProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return { started: false, reason: 'policy_blocked', message: guard.message };
         }
 
-        dispatch({ type: 'ADD_STYLE_REFERENCE', reference: params.newReference });
+        dispatch({
+          type: 'ADD_STYLE_REFERENCE',
+          reference: {
+            ...params.newReference,
+            profileLabel: params.newReference.profileLabel ?? ownerLabel,
+          },
+        });
         referenceAdded = true;
 
-        const response = await analyzeStyle(params.payload, controller.signal);
+        const response = await analyzeStyle(
+          params.payload,
+          controller.signal,
+          (progress) => {
+            if (runTokenRef.current[kind] !== token) return;
+            setTasks((prev) => ({
+              ...prev,
+              [kind]: {
+                ...prev[kind],
+                status: 'running',
+                statusMessage: progress.message,
+                referenceId: refId,
+              },
+            }));
+          }
+        );
         if (controller.signal.aborted) {
           throw new DOMException(TASK_META[kind].cancelMsg, 'AbortError');
         }
+        // Lapis kedua di klien: gerbang audit Analis Gaya yang sama
+        // dengan server sebelum profil gaya disimpan.
+        const ref = params.payload.reference;
+        const capabilities =
+          PROVIDER_CAPABILITIES[params.payload.config.providerId];
+        const styleViolation = styleAnalystGateViolation(
+          response.result.output as StyleAnalystOutput,
+          {
+            referenceType: ref.referenceType,
+            youtubeUrl: ref.youtubeUrl,
+            descriptionText: ref.descriptionText,
+            note: ref.note,
+            localMetrics: ref.localMetrics,
+            frameCountProvided: ref.framesBase64?.length ?? 0,
+            imageCountProvided: ref.imagesBase64?.length ?? 0,
+            hasVisualEvidence: Boolean(
+              ((ref.framesBase64?.length ?? 0) > 0 ||
+                (ref.imagesBase64?.length ?? 0) > 0) &&
+                capabilities?.image
+            ) || Boolean(ref.youtubeUrl && capabilities?.video),
+            isMockSimulation: response.result.isMock,
+          }
+        );
+        if (styleViolation) {
+          throw new Error(
+            `Analis Gaya Visual gagal: ${styleViolation} Jalankan ulang analisis gaya.`
+          );
+        }
         dispatch({ type: 'UPDATE_STYLE_REFERENCE', id: refId, patch: { status: 'analyzed' } });
-        dispatch({ type: 'UPSERT_STYLE_PROFILE', profile: response.profile });
+        dispatch({
+          type: 'UPSERT_STYLE_PROFILE',
+          profile: {
+            ...response.profile,
+            profileLabel: response.profile.profileLabel ?? ownerLabel,
+          },
+        });
         params.onProfileCreated?.(response.profile);
 
         if (runTokenRef.current[kind] === token) {

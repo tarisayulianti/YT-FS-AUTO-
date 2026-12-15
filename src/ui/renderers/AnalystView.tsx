@@ -14,8 +14,22 @@ export const AnalystView: React.FC<AnalystViewProps> = ({ data }) => {
   const recommendations = data.recommendations ?? [];
   const testPlan = data.testPlan ?? [];
   const dataWarnings = data.dataWarnings ?? [];
+  const mainConclusion = data.mainConclusion;
+  const mainProblemLabel: Record<string, string> = {
+    hook: 'Masalah utama: hook',
+    isi: 'Masalah utama: isi',
+    judul: 'Masalah utama: judul',
+    belum_cukup_data: 'Belum cukup data',
+    tidak_ada_masalah_utama: 'Tidak ada masalah utama',
+  };
 
   const copySummary = [
+    ...(mainConclusion
+      ? [
+          `KESIMPULAN: ${mainProblemLabel[mainConclusion.mainProblem] ?? mainConclusion.mainProblem} — ${mainConclusion.summary}`,
+          '',
+        ]
+      : []),
     'DIAGNOSIS PERFORMA:',
     ...diagnosis.map((d, i) => `${i + 1}. ${d.finding} (Bukti: ${d.evidence})`),
     '',
@@ -31,6 +45,15 @@ export const AnalystView: React.FC<AnalystViewProps> = ({ data }) => {
 
   return (
     <div className="space-y-5">
+      {/* Kesimpulan akhir satu baris untuk user */}
+      {mainConclusion && (
+        <div className="rounded-xl border border-sky-500/40 bg-sky-950/50 p-4 space-y-1">
+          <h4 className="text-sm font-semibold text-sky-100">
+            {mainProblemLabel[mainConclusion.mainProblem] ?? 'Kesimpulan'}
+          </h4>
+          <p className="text-xs leading-relaxed text-sky-100">{mainConclusion.summary}</p>
+        </div>
+      )}
       {/* Peringatan Kualitas Data (Menonjol sesuai BP) */}
       {dataWarnings.length > 0 && (
         <div
@@ -68,7 +91,7 @@ export const AnalystView: React.FC<AnalystViewProps> = ({ data }) => {
       {/* Diagnosis */}
       <div className="space-y-2.5">
         <div className="flex items-center gap-2">
-          <h4 className="text-sm font-semibold text-slate-100">Diagnosis Berbasis Bukti</h4>
+          <h4 className="text-sm font-semibold text-slate-100">Temuan dari data</h4>
           <Tooltip
             text="Temuan utama yang diturunkan langsung dari angka yang Anda tempel beserta tingkat keyakinannya."
             label="Panduan Diagnosis Analitik"
@@ -94,22 +117,35 @@ export const AnalystView: React.FC<AnalystViewProps> = ({ data }) => {
         </div>
       </div>
 
-      {/* Rekomendasi */}
+      {/* Rekomendasi — satu kartu per saran */}
       {recommendations.length > 0 && (
-        <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2.5">
+        <div className="space-y-2.5">
           <div className="flex items-center gap-2">
             <CheckSquare className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-            <h4 className="text-sm font-semibold text-slate-100">Rekomendasi Aksi</h4>
+            <h4 className="text-sm font-semibold text-slate-100">
+              Yang sebaiknya dilakukan ({recommendations.length})
+            </h4>
             <Tooltip
               text="Perubahan spesifik yang sebaiknya diterapkan pada batch video berikutnya."
               label="Panduan Rekomendasi Analitik"
             />
           </div>
-          <ul className="list-disc pl-5 space-y-1.5 text-xs leading-relaxed text-slate-200">
+          <p className="text-xs text-slate-400">
+            Kerjakan satu per satu, mulai dari nomor 1.
+          </p>
+          <div className="space-y-2">
             {recommendations.map((rec, idx) => (
-              <li key={`rec-${idx}`}>{rec}</li>
+              <div
+                key={`rec-${idx}`}
+                className="flex items-start gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-4"
+              >
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-xs font-bold text-emerald-300">
+                  {idx + 1}
+                </span>
+                <p className="text-xs leading-relaxed text-slate-200">{rec}</p>
+              </div>
             ))}
-          </ul>
+          </div>
         </div>
       )}
 
@@ -119,10 +155,10 @@ export const AnalystView: React.FC<AnalystViewProps> = ({ data }) => {
           <div className="flex items-center gap-2">
             <FlaskConical className="h-4 w-4 text-sky-400" aria-hidden="true" />
             <h4 className="text-sm font-semibold text-slate-100">
-              Rencana Uji Terukur ({testPlan.length})
+              Rencana uji coba ({testPlan.length})
             </h4>
             <Tooltip
-              text="Uji satu variabel dalam satu waktu dengan tolok ukur keberhasilan yang jelas."
+              text="Uji satu perubahan dalam satu waktu dengan patokan keberhasilan yang jelas."
               label="Panduan Rencana Eksperimen"
             />
           </div>
@@ -142,6 +178,12 @@ export const AnalystView: React.FC<AnalystViewProps> = ({ data }) => {
                   <span className="font-medium text-slate-400">Perubahan: </span>
                   {tp.change}
                 </p>
+                {(tp.sampleSize || tp.duration) && (
+                  <p className="text-xs leading-relaxed text-slate-300">
+                    <span className="font-medium text-slate-400">Sampel &amp; durasi: </span>
+                    {[tp.sampleSize, tp.duration].filter(Boolean).join(' · ')}
+                  </p>
+                )}
                 <p className="text-xs leading-relaxed text-emerald-300">
                   <span className="font-medium text-slate-400">Metrik Keberhasilan: </span>
                   {tp.successMetric}

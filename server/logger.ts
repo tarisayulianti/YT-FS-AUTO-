@@ -1,9 +1,20 @@
-import type { AgentId, ProviderId, TtsProviderId } from '../shared/schemas';
+import type {
+  AgentId,
+  ProductionProviderId,
+  ProviderId,
+  TtsProviderId,
+} from '../shared/schemas';
 import { ProviderCallError, sanitizeErrorMessage, type ProviderErrorKind } from './providers/types';
 
 export interface CallLogMeta {
-  agentId: AgentId | 'provider_test' | 'tts';
-  providerId: ProviderId | TtsProviderId;
+  agentId:
+    | AgentId
+    | 'provider_test'
+    | 'provider_connect'
+    | 'provider_reconnect'
+    | 'tts'
+    | 'keyframe';
+  providerId: ProviderId | TtsProviderId | ProductionProviderId;
   status: 'ok' | 'error';
   latencyMs: number;
   tokens?: number;

@@ -61,10 +61,36 @@ const ATTRIBUTE_META: Array<{
     title: 'Pola Thumbnail',
     tooltip: 'Struktur visual sampul video untuk memaksimalkan keterbacaan di feed.',
   },
+  {
+    key: 'camera',
+    title: 'Kamera',
+    tooltip: 'Framing dan gerakan kamera teramati untuk dipakai Sutradara per shot.',
+  },
+  {
+    key: 'lighting',
+    title: 'Cahaya',
+    tooltip: 'Arah dan sifat cahaya teramati untuk gambar kunci dan image-to-video.',
+  },
+  {
+    key: 'costume',
+    title: 'Pola Kostum',
+    tooltip: 'Pola kostum umum teramati; kostum spesifik aktor tetap dari data aktor.',
+  },
+  {
+    key: 'keyframePromptTemplate',
+    title: 'Template Prompt Gambar Kunci',
+    tooltip: 'Template prompt gambar kunci siap diisi Sutradara dari naskah dan aktor.',
+  },
+  {
+    key: 'imageToVideoPromptTemplate',
+    title: 'Template Prompt Image-to-Video',
+    tooltip: 'Template prompt gerakan dari gambar kunci siap diisi Sutradara.',
+  },
 ];
 
 export interface StyleProfileViewProps {
   attributes: StyleAttributes;
+  oneLineSummary?: string;
   edited?: boolean;
   ignoredAttributes?: string[];
   onChangeAttributes?: (next: StyleAttributes) => void;
@@ -76,6 +102,7 @@ export interface StyleProfileViewProps {
 
 export const StyleProfileView: React.FC<StyleProfileViewProps> = ({
   attributes,
+  oneLineSummary,
   edited = false,
   ignoredAttributes = [],
   onChangeAttributes,
@@ -97,8 +124,9 @@ export const StyleProfileView: React.FC<StyleProfileViewProps> = ({
     onChangeAttributes({
       ...attributes,
       [key]: {
+        ...attributes[key],
         value: nextValue,
-        confidence: attributes[key].confidence,
+        confidence: attributes[key]?.confidence ?? 'low',
         source: 'manual',
       },
     });
@@ -109,7 +137,10 @@ export const StyleProfileView: React.FC<StyleProfileViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
         <div className="flex items-center gap-2">
           <Palette className="h-4 w-4 text-sky-400" aria-hidden="true" />
-          <span>10 Atribut Gaya Abstrak (Inspirasi Produksi, Bukan Menyalin Karya)</span>
+          <span>
+            {ATTRIBUTE_META.filter((meta) => attributes[meta.key]).length} Atribut Gaya
+            (Inspirasi Produksi, Bukan Menyalin Karya)
+          </span>
         </div>
         {edited && (
           <span className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300">
@@ -119,10 +150,14 @@ export const StyleProfileView: React.FC<StyleProfileViewProps> = ({
         )}
       </div>
 
+      {oneLineSummary && (
+        <p className="text-xs text-slate-200">Ringkasan Gaya: {oneLineSummary}</p>
+      )}
+
       <div className="grid gap-3 md:grid-cols-2">
-        {ATTRIBUTE_META.map((meta) => {
+        {ATTRIBUTE_META.filter((meta) => attributes[meta.key]).map((meta) => {
           const isIgnored = ignoredAttributes.includes(meta.key);
-          const attr = attributes[meta.key];
+          const attr = attributes[meta.key]!;
 
           return (
             <div
@@ -144,6 +179,11 @@ export const StyleProfileView: React.FC<StyleProfileViewProps> = ({
                   <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300">
                     {label(attr.source)}
                   </span>
+                  {attr.evidenceType && (
+                    <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300">
+                      Bukti: {label(attr.evidenceType)}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -322,7 +362,7 @@ export const StyleProfileView: React.FC<StyleProfileViewProps> = ({
                 <textarea
                   rows={2}
                   aria-label={meta.title}
-                  value={attributes[meta.key].value}
+                  value={attributes[meta.key]!.value}
                   onChange={(e) =>
                     updateTextAttr(
                       meta.key as Exclude<StyleAttributeKey, 'rhythm' | 'color'>,
@@ -333,7 +373,7 @@ export const StyleProfileView: React.FC<StyleProfileViewProps> = ({
                 />
               ) : (
                 <p className="text-xs leading-relaxed text-slate-200">
-                  {attributes[meta.key].value}
+                  {attributes[meta.key]!.value}
                 </p>
               )}
 

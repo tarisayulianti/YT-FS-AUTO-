@@ -78,7 +78,7 @@ function describeUserInputs(agentId: AgentId): string[] {
       inputs.push('Topik Video & Platform Target dari pengguna');
       break;
     case 'scriptwriter':
-      inputs.push('Topik Video, Ringkasan Riset (bila aktif), & feedback revisi Kepatuhan');
+      inputs.push('Topik Video, hasil riset utuh + brief ide terpilih/pilar/seri (atau catatan jujur bila riset dilewati), draft judul/thumbnail, ringkasan aktor, & feedback revisi Kepatuhan');
       break;
     case 'visual':
       inputs.push('Hasil Naskah & feedback revisi Kepatuhan');
@@ -140,8 +140,6 @@ function evaluateSearchStatus(
   const engine =
     cfg.providerId === 'gemini'
       ? 'Google Search Grounding'
-      : cfg.providerId === 'apinex'
-      ? 'APInex Web Search'
       : cfg.providerId === 'openrouter'
       ? 'OpenRouter Web Search'
       : `${label(cfg.providerId)} Web Search`;

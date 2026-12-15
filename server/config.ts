@@ -1,26 +1,32 @@
-import {
-  AUTO_FREE_FALLBACK_MODELS,
-  MAX_TOKENS_LIMIT,
-  PROVIDER_IDS,
-} from '../shared/constants';
+import { CLAUDE_LOGIN_MODELS, MAX_TOKENS_LIMIT, PROVIDER_IDS } from '../shared/constants';
 import {
   evaluateModelPolicy,
   isPatternFreeModel,
   type ModelPolicyConfig,
 } from '../shared/modelPolicy';
 import type { ProviderId } from '../shared/schemas';
-import { DEFAULT_MODEL_CONFIGS, defaultModelForProvider } from '../shared/defaults';
+import {
+  getStoredProviderKey,
+  isProviderDisabled,
+  type ConnectableProviderId,
+} from './providerKeys';
+import {
+  parseCustomBaseUrlAllowlist,
+  resolveAllowedCustomBaseUrl,
+} from '../shared/customProvider';
 
 export interface ServerEnv {
   host: string;
   port: number;
   geminiApiKey: string;
   openrouterApiKey: string;
+  openrouterBaseUrl: string;
   nousApiKey: string;
   nousOauthClientId: string;
   enableNousOAuth: boolean;
-  apinexApiKey: string;
   customApiKey: string;
+  /** Allowlist base URL Provider Kustom dari operator (sudah tervalidasi). */
+  customBaseUrlAllowlist: string[];
   elevenlabsApiKey: string;
   rateLimitPerMin: number;
   strictRateLimitPerMin: number;
@@ -34,20 +40,57 @@ export interface ServerEnv {
   geminiModelAllowlist: string[];
   openrouterModelAllowlist: string[];
   nousModelAllowlist: string[];
-  apinexModelAllowlist: string[];
   autoFreeFallback: boolean;
 }
 
-export const PROVIDER_ALLOWLIST: readonly ProviderId[] = PROVIDER_IDS;
+export const PROVIDER_ALLOWLIST: readonly ProviderId[] = ['gemini', 'claude-login', 'mock', 'custom']; // OpenRouter & Nous dihapus 14 Des 2026
 
 /**
- * Daftar URL dasar tepercaya untuk provider Kustom (OpenAI-compatible).
- * Sengaja dibiarkan kosong hingga pemilik mengisi endpoint tepercaya secara eksplisit di kode server.
- * Browser tidak pernah diperbolehkan mengirim base URL sendiri.
+ * Allowlist base URL Provider Kustom (OpenAI-compatible) milik operator:
+ * CUSTOM_BASE_URL_ALLOWLIST (CSV) di environment server. Browser boleh
+ * memilih base URL per agent di Pengaturan Model, tetapi server hanya
+ * memakainya bila persis cocok dengan allowlist ini setelah normalisasi;
+ * URL asing/berbahaya fail-closed dan CUSTOM_API_KEY tidak pernah dikirim
+ * ke sana. Entri allowlist yang tidak aman dibuang saat parse.
  */
-export const BASE_URL_ALLOWLIST: readonly string[] = [];
+export function getCustomBaseUrlAllowlist(
+  env: Pick<ServerEnv, 'customBaseUrlAllowlist'> = getEnv()
+): string[] {
+  return env.customBaseUrlAllowlist;
+}
 
-export const CUSTOM_PROVIDER_BASE_URL: string = BASE_URL_ALLOWLIST[0] ?? '';
+/** Base URL kustom terpilih yang sah, atau null (belum diatur/di luar allowlist). */
+export function resolveCustomProviderBaseUrl(
+  rawUrl: string | null | undefined,
+  env: Pick<ServerEnv, 'customBaseUrlAllowlist'> = getEnv()
+): string | null {
+  return resolveAllowedCustomBaseUrl(rawUrl, env.customBaseUrlAllowlist);
+}
+
+/**
+ * URL dasar OpenRouter yang diizinkan.
+ * Hanya https://openrouter.ai/api/v1 (resmi) atau http://127.0.0.1:8787/v1 / http://localhost:8787/v1 (proxy lokal).
+ * URL lain akan fail-closed: provider tidak tersedia dan Authorization tidak dikirim.
+ */
+export const OPENROUTER_ALLOWED_BASE_URLS = [
+  'https://openrouter.ai/api/v1',
+  'http://127.0.0.1:8787/v1',
+  'http://localhost:8787/v1',
+] as const;
+
+export function isOpenRouterBaseUrlAllowed(url: string): boolean {
+  const normalized = url.trim().toLowerCase().replace(/\/+$/, '');
+  return OPENROUTER_ALLOWED_BASE_URLS.some((allowed) => allowed.toLowerCase().replace(/\/+$/, '') === normalized);
+}
+
+export function getValidatedOpenRouterBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (isOpenRouterBaseUrlAllowed(trimmed)) {
+    return trimmed.replace(/\/+$/, '');
+  }
+  // Fail-closed: return empty string to indicate invalid URL
+  return '';
+}
 
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -65,7 +108,7 @@ function getExplicitAllowlistForProvider(
   providerId: ProviderId,
   env: Pick<
     ServerEnv,
-    'geminiModelAllowlist' | 'openrouterModelAllowlist' | 'nousModelAllowlist' | 'apinexModelAllowlist'
+    'geminiModelAllowlist' | 'openrouterModelAllowlist' | 'nousModelAllowlist'
   >
 ): string[] {
   switch (providerId) {
@@ -75,36 +118,9 @@ function getExplicitAllowlistForProvider(
       return env.openrouterModelAllowlist;
     case 'nous':
       return env.nousModelAllowlist;
-    case 'apinex':
-      return env.apinexModelAllowlist;
     default:
       return [];
   }
-}
-
-function getImplicitModelsForProvider(providerId: ProviderId): string[] {
-  const models = new Set<string>();
-  for (const cfg of DEFAULT_MODEL_CONFIGS) {
-    if (cfg.providerId !== providerId) continue;
-    if (cfg.model.trim()) models.add(cfg.model.trim());
-    for (const fb of cfg.fallbackModels) {
-      if (fb.trim()) models.add(fb.trim());
-    }
-  }
-  const fallbackDefault = defaultModelForProvider(providerId);
-  if (fallbackDefault) {
-    models.add(fallbackDefault);
-  }
-  if (providerId === 'gemini') {
-    models.add('gemini-3.5-flash-lite');
-    models.add('gemini-2.5-pro');
-    models.add('gemini-2.5-flash');
-  }
-  const autoFree = (AUTO_FREE_FALLBACK_MODELS as Record<string, string>)[providerId];
-  if (autoFree) {
-    models.add(autoFree);
-  }
-  return Array.from(models);
 }
 
 const catalogFreeModels = new Map<ProviderId, Set<string>>();
@@ -123,6 +139,66 @@ export function recordCatalogFreeModels(
 
 export function clearCatalogFreeModelsForTests(): void {
   catalogFreeModels.clear();
+  catalogModelSearchSupport.clear();
+  catalogModelReasoning.clear();
+}
+
+/**
+ * Info reasoning PER MODEL dari katalog provider (mis. OpenRouter:
+ * reasoning.mandatory / default_enabled / supported_efforts).
+ * Model tidak ada di peta = belum diketahui dari katalog.
+ */
+export interface CatalogModelReasoning {
+  mandatory: boolean;
+  defaultEnabled: boolean;
+  supportedEfforts?: string[];
+}
+
+const catalogModelReasoning = new Map<ProviderId, Map<string, CatalogModelReasoning>>();
+
+export function recordCatalogModelReasoning(
+  providerId: ProviderId,
+  entries: Iterable<readonly [string, CatalogModelReasoning]>
+): void {
+  const next = new Map<string, CatalogModelReasoning>();
+  for (const [id, info] of entries) {
+    const trimmed = id.trim();
+    if (trimmed) next.set(trimmed, info);
+  }
+  catalogModelReasoning.set(providerId, next);
+}
+
+export function getCatalogModelReasoning(
+  providerId: ProviderId,
+  model: string
+): CatalogModelReasoning | undefined {
+  return catalogModelReasoning.get(providerId)?.get(model.trim());
+}
+
+/**
+ * Dukungan pencarian web PER MODEL dari katalog provider yang pernah
+ * dimuat server. Hanya nilai yang benar-benar dinyatakan katalog yang
+ * dicatat; model yang tidak ada di peta = belum diketahui, bukan diklaim.
+ */
+const catalogModelSearchSupport = new Map<ProviderId, Map<string, boolean>>();
+
+export function recordCatalogModelSearchSupport(
+  providerId: ProviderId,
+  entries: Iterable<readonly [string, boolean]>
+): void {
+  const next = new Map<string, boolean>();
+  for (const [id, supported] of entries) {
+    const trimmed = id.trim();
+    if (trimmed) next.set(trimmed, supported);
+  }
+  catalogModelSearchSupport.set(providerId, next);
+}
+
+export function getCatalogModelSearchSupport(
+  providerId: ProviderId,
+  model: string
+): boolean | undefined {
+  return catalogModelSearchSupport.get(providerId)?.get(model.trim());
 }
 
 export function isImplicitlyAllowedFreeModel(providerId: ProviderId, model: string): boolean {
@@ -142,27 +218,13 @@ export function getEffectiveModelAllowlist(
     | 'geminiModelAllowlist'
     | 'openrouterModelAllowlist'
     | 'nousModelAllowlist'
-    | 'apinexModelAllowlist'
   > = getEnv()
 ): string[] {
-  if (providerId === 'mock') {
-    return [];
-  }
-  const explicit = getExplicitAllowlistForProvider(providerId, env);
-  if (explicit.length > 0) {
-    return explicit;
-  }
-  if (!isLoopbackHost(env.host)) {
-    const merged = new Set<string>(getImplicitModelsForProvider(providerId));
-    const cachedFree = catalogFreeModels.get(providerId);
-    if (cachedFree) {
-      for (const m of cachedFree) {
-        merged.add(m);
-      }
-    }
-    return Array.from(merged);
-  }
-  return [];
+  if (providerId === 'mock') return [];
+  // Hanya allowlist eksplisit operator yang mengikat. Kosong = model pilihan user
+  // di tab Pengaturan Model diterima (termasuk mode publik), dengan plafon
+  // token/panggilan harian + rate limit sebagai perlindungan biaya.
+  return getExplicitAllowlistForProvider(providerId, env);
 }
 
 export type ProviderModelPolicyEnv = Pick<
@@ -171,7 +233,6 @@ export type ProviderModelPolicyEnv = Pick<
   | 'geminiModelAllowlist'
   | 'openrouterModelAllowlist'
   | 'nousModelAllowlist'
-  | 'apinexModelAllowlist'
 >;
 
 export function getProviderModelPolicy(
@@ -186,6 +247,15 @@ export function getProviderModelPolicy(
       allowFreeModels: true,
     };
   }
+  if (providerId === 'claude-login') {
+    // Hanya model yang benar-benar jalan lewat bridge lokal per model.
+    return {
+      restricted: true,
+      explicit: true,
+      allowlist: CLAUDE_LOGIN_MODELS.map((m) => m.id),
+      allowFreeModels: false,
+    };
+  }
 
   const explicit = getExplicitAllowlistForProvider(providerId, env);
   if (explicit.length > 0) {
@@ -197,22 +267,14 @@ export function getProviderModelPolicy(
     };
   }
 
-  if (isLoopbackHost(env.host)) {
-    return {
-      restricted: false,
-      explicit: false,
-      allowlist: [],
-      allowFreeModels: true,
-    };
-  }
-
-  const allowFreeModels =
-    providerId === 'apinex' || providerId === 'openrouter' || providerId === 'nous';
+  // Allowlist env kosong: tidak dibatasi, di loopback maupun mode publik.
+  // Model berbayar pilihan user diterima; plafon token/biaya tetap di server
+  // (SERVER_MAX_TOKENS_CAP, DAILY_CALL_CAP, DAILY_TOKEN_CAP, rate limit).
   return {
-    restricted: true,
+    restricted: false,
     explicit: false,
-    allowlist: getEffectiveModelAllowlist(providerId, env),
-    allowFreeModels,
+    allowlist: [],
+    allowFreeModels: true,
   };
 }
 
@@ -265,23 +327,56 @@ export function getEnv(): ServerEnv {
   const geminiModelAllowlist = parseCsvEnv(process.env.GEMINI_MODEL_ALLOWLIST);
   const openrouterModelAllowlist = parseCsvEnv(process.env.OPENROUTER_MODEL_ALLOWLIST);
   const nousModelAllowlist = parseCsvEnv(process.env.NOUS_MODEL_ALLOWLIST);
-  const apinexModelAllowlist = parseCsvEnv(process.env.APINEX_MODEL_ALLOWLIST);
   const rawMaxTokensCap = parsePositiveInt(
     process.env.SERVER_MAX_TOKENS_CAP,
     MAX_TOKENS_LIMIT
   );
 
+  const rawOpenRouterBaseUrl = (process.env.OPENROUTER_BASE_URL ?? '').trim();
+  const validatedOpenRouterBaseUrl = getValidatedOpenRouterBaseUrl(
+    rawOpenRouterBaseUrl || 'https://openrouter.ai/api/v1'
+  );
+  // Kunci dari layar Koneksi (file server-side) dipakai bila env kosong.
+  // Khusus OpenRouter: kunci user sendiri menang atas placeholder proxy
+  // vault dan diarahkan ke endpoint resmi, supaya kunci yang dites/dipakai
+  // benar-benar kunci user, bukan kunci vault di balik proxy lokal.
+  const storedOpenRouterKey = getStoredProviderKey('openrouter');
+  const envOpenRouterKey = (process.env.OPENROUTER_API_KEY ?? '').trim();
+  const useStoredOpenRouter = storedOpenRouterKey.length > 0;
+  // Provider yang diputus dari app: kunci env/proxy maupun kunci app tidak
+  // dipakai sama sekali sampai disambungkan ulang. Kunci server aslinya
+  // tidak dihapus/diubah, hanya ditimpa penanda nonaktif server-side.
+  const keyUnlessDisabled = (id: ConnectableProviderId, key: string): string =>
+    isProviderDisabled(id) ? '' : key;
   return {
     host: (process.env.HOST ?? '').trim() || '127.0.0.1',
     port: parsePositiveInt(process.env.PORT, 3000),
-    geminiApiKey: (process.env.GEMINI_API_KEY ?? '').trim(),
-    openrouterApiKey: (process.env.OPENROUTER_API_KEY ?? '').trim(),
-    nousApiKey: (process.env.NOUS_API_KEY ?? '').trim(),
+    geminiApiKey: keyUnlessDisabled(
+      'gemini',
+      getStoredProviderKey('gemini') || (process.env.GEMINI_API_KEY ?? '').trim()
+    ),
+    openrouterApiKey: keyUnlessDisabled(
+      'openrouter',
+      useStoredOpenRouter ? storedOpenRouterKey : envOpenRouterKey
+    ),
+    openrouterBaseUrl: useStoredOpenRouter
+      ? 'https://openrouter.ai/api/v1'
+      : validatedOpenRouterBaseUrl,
+    nousApiKey: keyUnlessDisabled(
+      'nous',
+      getStoredProviderKey('nous') || (process.env.NOUS_API_KEY ?? '').trim()
+    ),
     nousOauthClientId: (process.env.NOUS_OAUTH_CLIENT_ID ?? '').trim() || 'hermes-cli',
     enableNousOAuth: (process.env.ENABLE_NOUS_OAUTH ?? '').trim().toLowerCase() === 'true',
-    apinexApiKey: (process.env.APINEX_API_KEY ?? '').trim(),
     customApiKey: (process.env.CUSTOM_API_KEY ?? '').trim(),
-    elevenlabsApiKey: (process.env.ELEVENLABS_API_KEY ?? '').trim(),
+    customBaseUrlAllowlist: parseCustomBaseUrlAllowlist(
+      process.env.CUSTOM_BASE_URL_ALLOWLIST
+    ),
+    elevenlabsApiKey: keyUnlessDisabled(
+      'elevenlabs',
+      getStoredProviderKey('elevenlabs') ||
+        (process.env.ELEVENLABS_API_KEY ?? '').trim()
+    ),
     rateLimitPerMin: parsePositiveInt(process.env.RATE_LIMIT_PER_MIN, 20),
     strictRateLimitPerMin: parsePositiveInt(process.env.STRICT_RATE_LIMIT_PER_MIN, 6),
     dailyCallCap: parsePositiveInt(process.env.DAILY_CALL_CAP, 300),
@@ -294,7 +389,35 @@ export function getEnv(): ServerEnv {
     geminiModelAllowlist,
     openrouterModelAllowlist,
     nousModelAllowlist,
-    apinexModelAllowlist,
     autoFreeFallback: (process.env.AUTO_FREE_FALLBACK ?? '').trim().toLowerCase() !== 'false',
   };
+}
+
+/** Kunci provider dari environment/proxy vault server ada (nilai tidak ikut). */
+export function hasServerProviderKey(id: ConnectableProviderId): boolean {
+  const envKey =
+    id === 'openrouter'
+      ? (process.env.OPENROUTER_API_KEY ?? '').trim()
+      : id === 'gemini'
+        ? (process.env.GEMINI_API_KEY ?? '').trim()
+        : id === 'elevenlabs'
+          ? (process.env.ELEVENLABS_API_KEY ?? '').trim()
+          : (process.env.NOUS_API_KEY ?? '').trim();
+  return envKey.length > 0 && envKey !== 'MY_GEMINI_API_KEY';
+}
+
+/**
+ * Sumber koneksi provider untuk layar Koneksi: 'app' = kunci dipasang user
+ * lewat app, 'server' = dari environment/proxy vault server, 'disabled' =
+ * diputus dari app (penanda nonaktif menimpa kunci server, kunci aslinya
+ * tidak dihapus), 'none' = belum terhubung. Nilai kunci tidak pernah ikut.
+ */
+export function providerConnectionSource(
+  id: ConnectableProviderId
+): 'app' | 'server' | 'none' | 'disabled' {
+  if (isProviderDisabled(id)) return 'disabled';
+  const stored = getStoredProviderKey(id);
+  if (stored) return 'app';
+  if (hasServerProviderKey(id)) return 'server';
+  return 'none';
 }

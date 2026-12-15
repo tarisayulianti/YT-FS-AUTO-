@@ -1,30 +1,35 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense } from 'react';
 import { AgentTaskProvider } from './state/agentTaskContext';
 import { PipelineProvider } from './state/pipelineContext';
 import { StoreProvider, useStore } from './state/store';
 import { AppShell } from './ui/components/AppShell';
+import { lazyPage } from './ui/lazyPage';
 
-const Analytics = lazy(() =>
+const ContentPackage = lazyPage(() =>
+  import('./ui/pages/ContentPackage').then((m) => ({ default: m.ContentPackage }))
+);
+const Analytics = lazyPage(() =>
   import('./ui/pages/Analytics').then((m) => ({ default: m.Analytics }))
 );
-const Audit = lazy(() => import('./ui/pages/Audit').then((m) => ({ default: m.Audit })));
-const Ideas = lazy(() => import('./ui/pages/Ideas').then((m) => ({ default: m.Ideas })));
-const Knowledge = lazy(() =>
+const Audit = lazyPage(() => import('./ui/pages/Audit').then((m) => ({ default: m.Audit })));
+const Ideas = lazyPage(() => import('./ui/pages/Ideas').then((m) => ({ default: m.Ideas })));
+const Knowledge = lazyPage(() =>
   import('./ui/pages/Knowledge').then((m) => ({ default: m.Knowledge }))
 );
-const ModelSettings = lazy(() =>
+const ModelSettings = lazyPage(() =>
   import('./ui/pages/ModelSettings').then((m) => ({ default: m.ModelSettings }))
 );
-const SetupChannel = lazy(() =>
+const SetupChannel = lazyPage(() =>
   import('./ui/pages/SetupChannel').then((m) => ({ default: m.SetupChannel }))
 );
-const StyleReferences = lazy(() =>
+const StyleReferences = lazyPage(() =>
   import('./ui/pages/StyleReferences').then((m) => ({ default: m.StyleReferences }))
 );
-const VideoStudio = lazy(() =>
+const VideoStudio = lazyPage(() =>
   import('./ui/pages/VideoStudio').then((m) => ({ default: m.VideoStudio }))
 );
-const RakitVideo = lazy(() =>
+const Actors = lazyPage(() => import('./ui/pages/Actors').then((m) => ({ default: m.Actors })));
+const RakitVideo = lazyPage(() =>
   import('./ui/pages/RakitVideo').then((m) => ({ default: m.RakitVideo }))
 );
 
@@ -33,6 +38,8 @@ const StudioRouter: React.FC = () => {
 
   const renderPage = () => {
     switch (state.currentScreen) {
+      case 'package':
+        return <ContentPackage />;
       case 'setup':
         return <SetupChannel />;
       case 'style':
@@ -43,6 +50,8 @@ const StudioRouter: React.FC = () => {
         return <VideoStudio />;
       case 'assembly':
         return <RakitVideo />;
+      case 'actors':
+        return <Actors />;
       case 'audit':
         return <Audit />;
       case 'analytics':

@@ -17,6 +17,7 @@ export const PROFILE_OPTIONS = {
     'Teknologi dan AI',
     'Sejarah',
     'Misteri dan storytelling',
+    'Drama percintaan',
     'Bisnis dan produktivitas',
     'Motivasi',
     'Gaming',
@@ -34,6 +35,7 @@ export const PROFILE_OPTIONS = {
     'Hiburan',
     'Pendidikan',
     'Gaya hidup',
+    'Hubungan & percintaan',
     'Olahraga',
     'Otomotif',
     'Parenting',
@@ -96,6 +98,7 @@ export const PROFILE_PRESETS: ProfilePreset[] = [
     name: 'Edukasi santai',
     description: 'Sains dan fakta unik berdurasi pendek untuk audiens muda pemula.',
     profile: {
+      contentMode: 'faceless',
       niche: 'Sains dan fakta unik',
       sensitiveNiche: false,
       audience: {
@@ -120,6 +123,7 @@ export const PROFILE_PRESETS: ProfilePreset[] = [
     name: 'Berita dan analisis tegas',
     description: 'Berita, pasar, dan keuangan edukatif harian (niche sensitif).',
     profile: {
+      contentMode: 'faceless',
       niche: 'Berita/pasar/keuangan edukatif',
       sensitiveNiche: true,
       audience: {
@@ -144,6 +148,7 @@ export const PROFILE_PRESETS: ProfilePreset[] = [
     name: 'Storytelling dramatis',
     description: 'Misteri dan storytelling berdurasi menengah-panjang dengan ilustrasi.',
     profile: {
+      contentMode: 'faceless',
       niche: 'Misteri dan storytelling',
       sensitiveNiche: false,
       audience: {
@@ -160,6 +165,37 @@ export const PROFILE_PRESETS: ProfilePreset[] = [
       visualStyle: {
         mode: 'template',
         template: 'Ilustrasi',
+      },
+    },
+  },
+  {
+    id: 'drama_percintaan_shorts',
+    name: 'Drama percintaan Shorts',
+    description:
+      'Drama percintaan relate keseharian untuk Shorts vertikal 9:16, hook 3-5 detik pertama (channel yusiyonk).',
+    profile: {
+      contentMode: 'drama_percintaan',
+      niche: 'Drama percintaan',
+      sensitiveNiche: false,
+      audience: {
+        ageRange: '18-24',
+        interests: ['Hubungan & percintaan', 'Hiburan'],
+        level: 'Pemula',
+      },
+      language: 'Indonesia',
+      tone: 'Storytelling dramatis',
+      platform: 'youtube_shorts',
+      customPlatformNote:
+        'Channel yusiyonk (@yus_iyonk): Shorts vertikal 9:16, hook wajib menahan penonton di 3-5 detik pertama, konflik percintaan relate keseharian (bukan horor), upload manual.',
+      postingFrequency: 'Harian',
+      targetDuration: '30-60 detik',
+      voiceType: 'Lainnya',
+      customVoiceType: 'Dialog aktor (ElevenLabs bila diatur di Pengaturan Model)',
+      visualStyle: {
+        mode: 'template',
+        template: 'Lainnya',
+        customTemplate:
+          'Aktor image-to-video vertikal 9:16 sesuai foto referensi aktor terdaftar; variasi kamera/transisi/musik bebas.',
       },
     },
   },

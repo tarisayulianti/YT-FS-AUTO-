@@ -1,4 +1,8 @@
 import { GoogleGenAI, ThinkingLevel, type Part } from '@google/genai';
+import {
+  GEMINI_CONNECTION_TEST_ATTEMPT_TIMEOUT_MS,
+  GEMINI_CONNECTION_TEST_TIMEOUT_MS,
+} from '../../shared/constants';
 import { getEnv } from '../config';
 import {
   combineAbortSignals,
@@ -783,7 +787,17 @@ export const geminiProvider: LLMProvider = {
           errorName: 'AbortError',
         });
       }
-      throw mapGeminiError(err, hasYoutubeMedia);
+      const mapped = mapGeminiError(err, hasYoutubeMedia);
+      if (mapped.meta?.errorKind === 'local_timeout') {
+        throw new ProviderCallError(
+          'timeout',
+          504,
+          `Permintaan ke Gemini melewati batas ${Math.round(req.timeoutMs / 1000)} detik sebelum selesai. Model mungkin sedang padat; coba lagi beberapa saat${hasYoutubeMedia ? ' atau gunakan video yang lebih pendek' : ''}.`,
+          false,
+          mapped.meta
+        );
+      }
+      throw mapped;
     } finally {
       cleanup();
     }
@@ -800,9 +814,8 @@ export const geminiProvider: LLMProvider = {
     }
 
     const start = Date.now();
+    const deadline = start + GEMINI_CONNECTION_TEST_TIMEOUT_MS;
     const ai = getGeminiClient();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25_000);
 
     const isGemini4 = model.startsWith('gemini-4-') || model.startsWith('models/gemini-4-');
     const isGemini3Text =
@@ -814,7 +827,6 @@ export const geminiProvider: LLMProvider = {
 
     const testConfig: Record<string, unknown> = {
       maxOutputTokens: supportsThinkingLow ? 128 : 64,
-      abortSignal: controller.signal,
     };
 
     if (supportsThinkingLow) {
@@ -824,16 +836,23 @@ export const geminiProvider: LLMProvider = {
     }
 
     const maxAttempts = 3;
-    const fallbackDelaysMs = [400, 1000];
+    const fallbackDelaysMs = [2000, 5000];
     let lastError: ProviderCallError | null = null;
+    let localTimeoutRetryUsed = false;
 
-    try {
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) break;
+        const controller = new AbortController();
+        const timer = setTimeout(
+          () => controller.abort(),
+          Math.min(GEMINI_CONNECTION_TEST_ATTEMPT_TIMEOUT_MS, remainingMs)
+        );
         try {
           const response = await ai.models.generateContent({
             model,
             contents: 'Balas dengan satu kata: OK',
-            config: testConfig,
+            config: { ...testConfig, abortSignal: controller.signal },
           });
           const latencyMs = Date.now() - start;
           const reply = (response.text ?? '').trim();
@@ -855,25 +874,52 @@ export const geminiProvider: LLMProvider = {
         } catch (err) {
           const mapped = err instanceof ProviderCallError ? err : mapGeminiError(err, false);
           lastError = mapped;
-          if (attempt >= maxAttempts || !mapped.retryable || controller.signal.aborted) {
+          const isLocalTimeout = mapped.meta?.errorKind === 'local_timeout';
+          const canRetryLocalTimeout =
+            isLocalTimeout && !localTimeoutRetryUsed && deadline - Date.now() > 1000;
+          if (canRetryLocalTimeout) localTimeoutRetryUsed = true;
+          if (
+            attempt >= maxAttempts ||
+            (!mapped.retryable && !canRetryLocalTimeout) ||
+            deadline - Date.now() <= 1000
+          ) {
+            if (isLocalTimeout) {
+              throw new ProviderCallError(
+                'timeout',
+                504,
+                `Tes koneksi Gemini (${model}) melewati batas ${GEMINI_CONNECTION_TEST_TIMEOUT_MS / 1000} detik${localTimeoutRetryUsed ? ' walau sudah diulang sekali' : ''}. Model mungkin sedang padat; coba lagi beberapa saat.`,
+                false,
+                mapped.meta
+              );
+            }
             throw mapped;
           }
           const retryAfter = mapped.meta?.retryAfterMs;
-          const waitMs =
+          const waitMs = Math.min(
+            Math.max(0, deadline - Date.now() - 1000),
             typeof retryAfter === 'number' && Number.isFinite(retryAfter)
-              ? Math.min(3_000, Math.max(200, retryAfter))
-              : (fallbackDelaysMs[attempt - 1] ?? 1000);
-          await sleepWithAbort(waitMs, controller.signal).catch((abortErr) => {
-            throw mapGeminiError(abortErr, false);
-          });
+              ? Math.min(10_000, Math.max(200, retryAfter))
+              : (fallbackDelaysMs[attempt - 1] ?? 5000)
+          );
+          if (waitMs > 0) {
+            await sleepWithAbort(waitMs, new AbortController().signal);
+          }
+        } finally {
+          clearTimeout(timer);
         }
+      }
+      if (lastError?.meta?.errorKind === 'local_timeout') {
+        throw new ProviderCallError(
+          'timeout',
+          504,
+          `Tes koneksi Gemini (${model}) melewati batas ${GEMINI_CONNECTION_TEST_TIMEOUT_MS / 1000} detik walau sudah diulang sekali. Model mungkin sedang padat; coba lagi beberapa saat.`,
+          false,
+          lastError.meta
+        );
       }
       throw (
         lastError ??
         new ProviderCallError('provider_error', 502, 'Tes koneksi Gemini gagal.', false)
       );
-    } finally {
-      clearTimeout(timer);
-    }
   },
 };

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FIXTURES } from '../server/providers/mockFixtures';
+import { buildMockOrchestratorForInput, buildMockPackaging, FIXTURES } from '../server/providers/mockFixtures';
 import { SAMPLE_PROFILE_FOR_TEST } from './agentInputs';
 import type {
   PackagingOutput,
@@ -181,9 +181,21 @@ test('Langkah 4 & 14: Draft judul+thumbnail menghasilkan 3-5 opsi dan ringkasan 
       if (req.agentId === 'scriptwriter') {
         capturedScriptwriterInput = req.input as Record<string, unknown>;
       }
+      const fixture =
+        req.agentId === 'packaging'
+          ? buildMockPackaging({
+          ...(req.input as Record<string, unknown>),
+          actorNames: ((req.input as { actors?: Array<{ characterName: string }> }).actors ?? []).map(
+            (actor) => actor.characterName
+          ),
+          revisionFeedback: req.revisionFeedback,
+        } as never)
+          : FIXTURES[req.agentId as keyof typeof FIXTURES];
       return makeAgentResult(
         req.agentId,
-        FIXTURES[req.agentId as keyof typeof FIXTURES]
+        req.agentId === 'orchestrator'
+          ? buildMockOrchestratorForInput(req.input as Record<string, unknown>)
+          : fixture
       );
     },
   };
@@ -272,6 +284,39 @@ test('Langkah 12: generateUploadMetadata menyusun judul, deskripsi, tag, dan cha
   assert.ok(meta.description.includes('Chapters:'));
   assert.ok(meta.tags.length > 0);
   assert.ok(meta.copyPasteBlock.includes('JUDUL:'));
+});
+
+test('Metadata export membawa label sumber suara episode (Suara: Video / Suara: ElevenLabs), dan tidak menebak bila tidak ada', () => {
+  const entry = makeSampleHistoryEntry('run_meta_voice');
+  const edl = importHistoryToEdl(entry, {
+    knowledge: DEFAULT_KNOWLEDGE,
+    modelConfigs: DEFAULT_MODEL_CONFIGS,
+  });
+
+  const metaVideo = generateUploadMetadata({
+    title: 'Judul Video',
+    platform: 'youtube_shorts',
+    edl: { ...edl, voiceSource: 'video' },
+  });
+  assert.equal(metaVideo.voiceSource, 'video');
+  assert.ok(metaVideo.copyPasteBlock.includes('Suara: Video'));
+
+  const metaEleven = generateUploadMetadata({
+    title: 'Judul Eleven',
+    platform: 'youtube_shorts',
+    edl,
+    voiceSource: 'elevenlabs',
+  });
+  assert.equal(metaEleven.voiceSource, 'elevenlabs');
+  assert.ok(metaEleven.copyPasteBlock.includes('Suara: ElevenLabs'));
+
+  const metaUnknown = generateUploadMetadata({
+    title: 'Judul Lama',
+    platform: 'youtube_shorts',
+    edl,
+  });
+  assert.equal(metaUnknown.voiceSource, undefined);
+  assert.ok(!metaUnknown.copyPasteBlock.includes('Suara:'));
 });
 
 test('Langkah 13: Stub QA Shorts gagal jika durasi > 60 detik atau bukan rasio vertikal 9:16', () => {

@@ -24,6 +24,21 @@ import {
   type RenderValidationResult,
 } from '../../shared/renderQc';
 import { getAsset } from '../state/assetManager';
+import {
+  extractSubtitleCuesFromEdl,
+  type SubtitleCue,
+} from '../../shared/subtitles';
+
+/**
+ * Cue subtitle TERBAKAR pada render: sumber yang sama persis dengan
+ * SRT/ASS (extractSubtitleCuesFromEdl — timestamp per kalimat bila ada),
+ * bukan klip teks per adegan. Teks/waktu yang terbakar = teks/waktu SRT/ASS.
+ */
+export function burnedSubtitleCues(edl: EdlProject): SubtitleCue[] {
+  return extractSubtitleCuesFromEdl(edl).filter(
+    (cue) => cue.text.trim().length > 0 && cue.endSec > cue.startSec
+  );
+}
 
 export interface RenderProgressInfo {
   percent: number;
@@ -183,7 +198,7 @@ async function renderSlatePngBytes(
 async function renderSubtitleOverlayPngBytes(
   width: number,
   height: number,
-  clip: EdlClip
+  cue: SubtitleCue
 ): Promise<Uint8Array> {
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -195,12 +210,12 @@ async function renderSubtitleOverlayPngBytes(
 
   ctx.clearRect(0, 0, width, height);
 
-  const content = clip.text?.trim() ?? '';
+  const content = cue.text.trim();
   if (!content) {
     return canvasToPngUint8Array(canvas);
   }
 
-  const style = clip.textStyle ?? DEFAULT_CLIP_TEXT_STYLE;
+  const style = { ...DEFAULT_CLIP_TEXT_STYLE, ...(cue.textStyle ?? {}) };
   const weightNum = style.fontWeight === 'normal' ? '400' : '700';
   const scaleFactor = Math.max(1.4, height / 568);
   const fontSize = Math.max(20, Math.min(96, Math.round((style.fontSize ?? 16) * scaleFactor)));
@@ -212,7 +227,7 @@ async function renderSubtitleOverlayPngBytes(
   const horizontalMargin = Math.round(width * 0.06);
   const lines = wrapTextLines(ctx, content, width - horizontalMargin * 2.5);
   const boxHeight = lines.length * lineHeight + Math.round(fontSize * 1.1);
-  const pos = clip.textPosition ?? 'bottom';
+  const pos = cue.position ?? 'bottom';
   const boxY =
     pos === 'top'
       ? Math.round(height * 0.06)
@@ -597,33 +612,31 @@ export async function renderEdlInBrowser(
       filterChains.push(`${segLabels.join('')}concat=n=${segLabels.length}:v=1:a=0[vbase]`);
     }
 
-    // 3. Overlay PNG untuk tiap klip track 'text'
-    const textClips = edl.clips
-      .filter((c) => c.track === 'text' && Boolean(c.text?.trim()))
-      .slice()
-      .sort((a, b) => a.startSec - b.startSec || a.layer - b.layer);
+    // 3. Overlay PNG subtitle terbakar per cue — cue yang sama dengan
+    // SRT/ASS (timestamp per kalimat), bukan klip teks per adegan.
+    const subtitleCues = burnedSubtitleCues(edl);
 
     let currentVideoLabel = '[vbase]';
-    for (let i = 0; i < textClips.length; i += 1) {
+    for (let i = 0; i < subtitleCues.length; i += 1) {
       throwIfAborted(signal);
-      const tClip = textClips[i];
+      const cue = subtitleCues[i];
       const subPngPath = `sub_overlay_${i}.png`;
-      const pngBytes = await renderSubtitleOverlayPngBytes(target.width, target.height, tClip);
+      const pngBytes = await renderSubtitleOverlayPngBytes(target.width, target.height, cue);
       await ffmpeg.writeFile(subPngPath, pngBytes, { signal });
       createdFiles.push(subPngPath);
 
       const subIdx = nextInputIndex++;
       inputArgs.push('-loop', '1', '-t', totalSec.toFixed(2), '-i', subPngPath);
-      const start = Math.max(0, tClip.startSec).toFixed(2);
-      const end = Math.min(totalSec, tClip.startSec + tClip.durationSec).toFixed(2);
-      const nextLabel = i === textClips.length - 1 ? '[vout]' : `[vtxt_${i}]`;
+      const start = Math.max(0, cue.startSec).toFixed(2);
+      const end = Math.min(totalSec, cue.endSec).toFixed(2);
+      const nextLabel = i === subtitleCues.length - 1 ? '[vout]' : `[vtxt_${i}]`;
       filterChains.push(
         `${currentVideoLabel}[${subIdx}:v]overlay=0:0:enable='between(t,${start},${end})'${nextLabel}`
       );
       currentVideoLabel = nextLabel;
     }
 
-    if (textClips.length === 0) {
+    if (subtitleCues.length === 0) {
       filterChains.push(`${currentVideoLabel}copy[vout]`);
     }
 
@@ -660,8 +673,9 @@ export async function renderEdlInBrowser(
       inputArgs.push('-i', info.path);
       const clipAudio = aClip.audio ?? DEFAULT_CLIP_AUDIO;
       const delayMs = Math.max(0, Math.round(aClip.startSec * 1000));
+      const sourceOffsetSec = Math.max(0, aClip.sourceOffsetSec ?? 0);
       const parts = [
-        `atrim=0:${aClip.durationSec.toFixed(2)}`,
+        `atrim=${sourceOffsetSec.toFixed(2)}:${(sourceOffsetSec + aClip.durationSec).toFixed(2)}`,
         'asetpts=PTS-STARTPTS',
         'aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo',
       ];
@@ -771,23 +785,22 @@ export async function renderEdlInBrowser(
     const validation = validateRenderedOutput(probe, edl, target);
     const qcReport = runRenderedVideoQc(probe, edl, target);
 
-    if (!validation.ok || qcReport.verdict === 'REJECT') {
-      const rejectReasons = qcReport.findings
-        .filter((f) => f.severity === 'high')
-        .map((f) => f.title)
-        .join('; ');
-      throw new RenderOutputValidationError(
-        `Render ditolak oleh gerbang QC Final (Verdict: REJECT). Alasan: ${rejectReasons || validation.errors.join(' ')}`,
-        { validation, qcReport, probe, logs }
-      );
-    }
+    // File tetap dikembalikan walau validasi/QC menolak: gerbang export
+    // memblokir final, tetapi draft berlabel tetap boleh diunduh untuk
+    // peninjauan. Membuang blob di sini membuat draft ikut hilang.
+    const rejected = !validation.ok || qcReport.verdict === 'REJECT';
 
     const slug = edl.projectId.replace(/[^a-zA-Z0-9_-]+/g, '_');
     const safeBytes = new Uint8Array(outBytes.byteLength);
     safeBytes.set(outBytes);
     const blob = new Blob([safeBytes.buffer], { type: 'video/mp4' });
 
-    report(100, 'Render & validasi QC selesai.');
+    report(
+      100,
+      rejected
+        ? 'Render selesai tetapi QC menolak final; file hanya tersedia sebagai draft berlabel.'
+        : 'Render & validasi QC selesai.'
+    );
     return {
       blob,
       mimeType: 'video/mp4',

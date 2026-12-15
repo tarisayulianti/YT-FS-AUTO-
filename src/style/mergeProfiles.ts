@@ -49,7 +49,27 @@ function pickHighestWeightTextAttr(
   const best = eligible.reduce((prev, curr) =>
     curr.normWeight > prev.normWeight ? curr : prev
   );
-  return structuredClone(best.item.profile.attributes[key]);
+  return structuredClone(best.item.profile.attributes[key]) as StyleAttribute<string>;
+}
+
+/**
+ * Atribut produksi opsional (kamera/cahaya/kostum/template prompt):
+ * hanya ikut bila minimal satu sumber benar-benar memilikinya dan
+ * tidak mengabaikannya. Profil lama tanpa atribut ini tidak
+ * dikarang isinya saat digabung.
+ */
+function pickOptionalTextAttr(
+  items: Array<{ item: MergeSourceInput; normWeight: number }>,
+  key: 'camera' | 'lighting' | 'costume' | 'keyframePromptTemplate' | 'imageToVideoPromptTemplate'
+): StyleAttribute<string> | undefined {
+  const eligible = items.filter(
+    ({ item }) => isIncluded(item, key) && item.profile.attributes[key] !== undefined
+  );
+  if (eligible.length === 0) return undefined;
+  const best = eligible.reduce((prev, curr) =>
+    curr.normWeight > prev.normWeight ? curr : prev
+  );
+  return structuredClone(best.item.profile.attributes[key]) as StyleAttribute<string>;
 }
 
 function combineConfidence(levels: ConfidenceLevel[]): ConfidenceLevel {
@@ -185,6 +205,14 @@ export function mergeProfiles(
     transitions: pickHighestWeightTextAttr(weighted, 'transitions'),
     audio: pickHighestWeightTextAttr(weighted, 'audio'),
     thumbnail: pickHighestWeightTextAttr(weighted, 'thumbnail'),
+    camera: pickOptionalTextAttr(weighted, 'camera'),
+    lighting: pickOptionalTextAttr(weighted, 'lighting'),
+    costume: pickOptionalTextAttr(weighted, 'costume'),
+    keyframePromptTemplate: pickOptionalTextAttr(weighted, 'keyframePromptTemplate'),
+    imageToVideoPromptTemplate: pickOptionalTextAttr(
+      weighted,
+      'imageToVideoPromptTemplate'
+    ),
   };
 
   const referenceIds = Array.from(
@@ -209,6 +237,11 @@ export function mergeProfiles(
     'transitions',
     'audio',
     'thumbnail',
+    'camera',
+    'lighting',
+    'costume',
+    'keyframePromptTemplate',
+    'imageToVideoPromptTemplate',
   ];
   for (const key of allKeys) {
     if (!weighted.some(({ item }) => isIncluded(item, key))) {

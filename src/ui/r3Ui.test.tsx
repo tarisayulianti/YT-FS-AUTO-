@@ -28,6 +28,7 @@ import { ChipGroup, SelectField } from './components/FormFields';
 import { Header } from './components/Header';
 import { StyleReferenceAnalyzerForm } from './components/StyleReferenceAnalyzerForm';
 import { Ideas } from './pages/Ideas';
+import { Analytics } from './pages/Analytics';
 import { Knowledge } from './pages/Knowledge';
 import { ModelSettings } from './pages/ModelSettings';
 import { SetupChannel } from './pages/SetupChannel';
@@ -377,8 +378,8 @@ test('R3-15 & N3-02: semua kontrol form di DOM memiliki label aksesibel (dengan 
   }
 });
 
-test('R3-16 & N3-02: StyleReferenceAnalyzerForm menonaktifkan submit pada upload_video/upload_images untuk mock dan mengaktifkannya untuk gemini', () => {
-  // 1. Provider Mock (tanpa capability image) -> warning tampil dan button.disabled === true
+test('R3-16 & N3-02: StyleReferenceAnalyzerForm menonaktifkan submit bila input belum diisi (dengan alasan), dan mock menambah peringatan kapabilitas gambar', () => {
+  // 1. Provider Mock (tanpa capability image) -> tombol nonaktif dengan alasan.
   const mockHarness = renderInDom(
     React.createElement(
       StoreProvider,
@@ -396,8 +397,12 @@ test('R3-16 & N3-02: StyleReferenceAnalyzerForm menonaktifkan submit pada upload
     }
   );
   try {
-    // Awalnya tab description tidak menonaktifkan tombol
-    assert.equal(findButton(mockHarness.rootEl, 'Analisis & Simpan Profil Gaya').disabled, false);
+    // Awalnya tab description kosong -> tombol nonaktif dengan alasan isi deskripsi dulu.
+    assert.equal(findButton(mockHarness.rootEl, 'Analisis & Simpan Profil Gaya').disabled, true);
+    assert.ok(
+      (mockHarness.rootEl.textContent ?? '').includes('Isi deskripsi gaya dulu'),
+      'Alasan tombol nonaktif harus tampil di sebelah tombol'
+    );
 
     for (const tabText of ['Unggah Video', 'Unggah Gambar']) {
       act(() => {
@@ -405,7 +410,7 @@ test('R3-16 & N3-02: StyleReferenceAnalyzerForm menonaktifkan submit pada upload
       });
       const alertEl = mockHarness.rootEl.querySelector('[role="alert"]');
       assert.ok(
-        alertEl?.textContent?.includes('tidak mendukung input Gambar/Frame'),
+        alertEl?.textContent?.includes('nggak bisa membaca gambar/frame'),
         `Tab "${tabText}" harus menampilkan peringatan kapabilitas untuk provider mock`
       );
       assert.equal(
@@ -418,7 +423,9 @@ test('R3-16 & N3-02: StyleReferenceAnalyzerForm menonaktifkan submit pada upload
     mockHarness.cleanup();
   }
 
-  // 2. Kontrol negatif: provider Gemini (image: true) -> peringatan tidak muncul dan button.disabled === false
+  // 2. Kontrol negatif: provider Gemini (image: true) -> peringatan kapabilitas
+  // tidak muncul; tombol tetap nonaktif tapi alasannya soal file yang belum dipilih,
+  // bukan soal kapabilitas provider.
   const geminiHarness = renderInDom(
     React.createElement(
       StoreProvider,
@@ -446,8 +453,13 @@ test('R3-16 & N3-02: StyleReferenceAnalyzerForm menonaktifkan submit pada upload
       );
       assert.equal(
         findButton(geminiHarness.rootEl, 'Analisis & Simpan Profil Gaya').disabled,
-        false,
-        `Tombol submit pada "${tabText}" harus aktif untuk Gemini`
+        true,
+        `Tombol submit pada "${tabText}" harus nonaktif bila file belum dipilih`
+      );
+      assert.ok(
+        (geminiHarness.rootEl.textContent ?? '').includes('Pilih file video dulu') ||
+          (geminiHarness.rootEl.textContent ?? '').includes('Pilih 3–8 gambar dulu'),
+        `Tombol pada "${tabText}" harus memberi alasan file yang belum dipilih`
       );
     }
   } finally {
@@ -808,7 +820,7 @@ test('N3-03 UI: Header menampilkan label pemulihan darurat & dialog konfirmasi p
   }
 });
 
-test('R3-18e & N3-02: Header menonaktifkan Impor JSON dan Hapus Data saat pipeline lock aktif dan mengaktifkannya lagi setelah selesai', async () => {
+test('R3-18e & N3-02: Header menonaktifkan Impor JSON dan Hapus Data di Privasi & Data saat pipeline lock aktif dan mengaktifkannya lagi setelah selesai', async () => {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -849,7 +861,7 @@ test('R3-18e & N3-02: Header menonaktifkan Impor JSON dan Hapus Data saat pipeli
     React.createElement(
       PipelineProvider,
       null,
-      React.createElement(Header, { title: 'Studio Video', subtitle: 'Subjudul' })
+      React.createElement(AppShell, null, React.createElement('div', null, 'Konten'))
     )
   );
 
@@ -871,7 +883,7 @@ test('R3-18e & N3-02: Header menonaktifkan Impor JSON dan Hapus Data saat pipeli
         React.createElement(
           PipelineProvider,
           null,
-          React.createElement(Header, { title: 'Studio Video', subtitle: 'Subjudul' })
+          React.createElement(AppShell, null, React.createElement('div', null, 'Konten'))
         )
       )
     );
@@ -884,6 +896,132 @@ test('R3-18e & N3-02: Header menonaktifkan Impor JSON dan Hapus Data saat pipeli
       await runPromise;
     }
     harness.cleanup();
+  }
+});
+
+test('Hapus Data pindah ke Privasi & Data + konfirmasi dua langkah (ketik HAPUS)', () => {
+  // Header saja: cuma Impor + Ekspor, tidak ada Hapus Data.
+  const headerHarness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        PipelineProvider,
+        null,
+        React.createElement(Header, { title: 'Studio Video', subtitle: 'Subjudul' })
+      )
+    )
+  );
+  try {
+    assert.ok(findButton(headerHarness.rootEl, 'Impor JSON'));
+    assert.ok(findButton(headerHarness.rootEl, 'Ekspor JSON'));
+    const headerButtons = Array.from(headerHarness.rootEl.querySelectorAll('button')).map(
+      (b) => (b.textContent ?? '').trim()
+    );
+    assert.ok(!headerButtons.some((t) => t === 'Hapus Data'), 'Header tidak boleh lagi berisi tombol Hapus Data');
+  } finally {
+    headerHarness.cleanup();
+  }
+
+  // AppShell: tombol ada di Privasi & Data; dialog 2 langkah (portal ke document.body).
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        PipelineProvider,
+        null,
+        React.createElement(AppShell, null, React.createElement('div', null, 'Konten'))
+      )
+    )
+  );
+  try {
+    const doc = harness.dom.window.document;
+    assert.ok(harness.rootEl.textContent?.includes('Privasi & Data'));
+    act(() => {
+      findButton(harness.rootEl, 'Hapus Data').click();
+    });
+    assert.ok(doc.body.textContent?.includes('Langkah 1 dari 2'), 'Langkah 1 dialog harus tampil');
+    act(() => {
+      findButton(doc, 'Lanjut ke konfirmasi akhir').click();
+    });
+    assert.ok(doc.body.textContent?.includes('Langkah 2 dari 2'), 'Langkah 2 dialog harus tampil');
+    const finalBtn = findButton(doc, 'Ya, Hapus Semua Data Lokal');
+    assert.equal(finalBtn.disabled, true, 'Tombol hapus nonaktif sebelum ketik HAPUS');
+    const input = doc.querySelector('#hapus-data-ketik') as HTMLInputElement;
+    assert.ok(input, 'Input ketik HAPUS harus ada di langkah 2');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(input, 'HAPUS');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    assert.equal(findButton(doc, 'Ya, Hapus Semua Data Lokal').disabled, false, 'Tombol hapus aktif setelah ketik HAPUS');
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('Contoh tab kosong: Ide tampilkan kalender 7 hari, Studio isi topik contoh, Analitik simpan 3 entri [CONTOH]', () => {
+  const ideasHarness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(AgentTaskProvider, null, React.createElement(Ideas))
+    )
+  );
+  try {
+    assert.ok(ideasHarness.rootEl.textContent?.includes('Kalender contoh 7 hari'));
+    assert.ok(ideasHarness.rootEl.textContent?.includes('Minggu'));
+    act(() => {
+      findButton(ideasHarness.rootEl, 'Coba contoh ini').click();
+    });
+    assert.ok(ideasHarness.rootEl.textContent?.includes('Pratinjau contoh'));
+    assert.ok(ideasHarness.rootEl.textContent?.includes('[CONTOH] Dia Bilang Cuma Teman'));
+  } finally {
+    ideasHarness.cleanup();
+  }
+
+  const studioHarness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(VideoStudio))
+      )
+    )
+  );
+  try {
+    assert.ok(studioHarness.rootEl.textContent?.includes('Naskah contoh — 1 adegan'));
+    act(() => {
+      findButton(studioHarness.rootEl, 'Coba contoh ini').click();
+    });
+    const topicInput = studioHarness.rootEl.querySelector('#studio-topic') as HTMLTextAreaElement;
+    assert.equal(topicInput.value, 'Dia Bilang Cuma Teman');
+  } finally {
+    studioHarness.cleanup();
+  }
+
+  const analyticsHarness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(AgentTaskProvider, null, React.createElement(Analytics))
+    )
+  );
+  try {
+    assert.ok(analyticsHarness.rootEl.textContent?.includes('Data contoh — 3 video'));
+    act(() => {
+      findButton(analyticsHarness.rootEl, 'Coba contoh ini').click();
+    });
+    const text = analyticsHarness.rootEl.textContent ?? '';
+    assert.ok(text.includes('[CONTOH] Dia Bilang Cuma Teman — Episode 1'));
+    assert.ok(text.includes('[CONTOH] Chat Lama Dibalas Setelah 3 Bulan'));
+    assert.ok(text.includes('[CONTOH] Cemburu Tapi Bilang Nggak Apa-apa'));
+    assert.equal(findButton(analyticsHarness.rootEl, 'Analisis Performa').disabled, false);
+  } finally {
+    analyticsHarness.cleanup();
   }
 });
 
@@ -956,10 +1094,8 @@ test('SetupChannel menampilkan peringatan perubahan belum disimpan dan Ideas ser
     React.createElement(StoreProvider, null, React.createElement(SetupChannel))
   );
   try {
-    assert.equal(
-      (setupHarness.rootEl.textContent ?? '').includes('Ada perubahan konfigurasi yang belum disimpan'),
-      false
-    );
+    act(() => { findButton(setupHarness.rootEl, 'Buat Profil Channel pertama').click(); });
+    act(() => { findButton(setupHarness.rootEl, 'Edukasi santai').click(); });
     act(() => {
       findButton(setupHarness.rootEl, 'TikTok').click();
     });

@@ -67,14 +67,27 @@ export const LABELS: Record<string, string> = {
   model: 'Analisis Model AI',
   manual: 'Edit Manual',
 
+  // StyleEvidenceType
+  direct_visual: 'Terlihat Langsung',
+  guess: 'Tebakan / Belum Teramati',
+
   // ProviderId & TtsProviderId
   mock: 'Mock (Simulasi)',
   gemini: 'Google Gemini',
+  'claude-login': 'Claude (login)',
   openrouter: 'OpenRouter',
   elevenlabs: 'ElevenLabs',
   nous: 'Nous Portal',
-  apinex: 'APInex',
   custom: 'Provider Kustom',
+
+  // Slot model produksi
+  keyframe: 'Gambar Kunci (Keyframe)',
+  image_to_video: 'Image-to-Video',
+  elevenlabs_dialogue: 'Dialog ElevenLabs',
+  elevenlabs_sfx: 'SFX ElevenLabs',
+  elevenlabs_music: 'Musik ElevenLabs',
+  // Slot tunggal lama, hanya muncul sebelum migrasi konfigurasi lama.
+  elevenlabs_audio: 'Audio ElevenLabs (Dialog/SFX/Musik)',
 
   // JsonMode
   json_schema: 'Skema JSON Ketat',

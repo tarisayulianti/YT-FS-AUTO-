@@ -14,19 +14,29 @@ import type {
   AgentId,
   AgentModelConfig,
   JsonMode,
+  ProductionModelConfig,
   ProviderId,
+  TtsConfig,
 } from '../../shared/schemas';
 import { evaluateModelPolicy } from '../../shared/modelPolicy';
 import {
   DEFAULT_CUSTOM_MODEL,
   DEFAULT_GEMINI_MODEL,
   DEFAULT_MOCK_MODEL,
+  DEFAULT_TTS_CONFIG,
   defaultModelForProvider,
+  mergeProductionModelConfigs,
+  MODEL_PRESETS,
+  productionConfigsForPreset,
   RECOMMENDED_AGENT_SETTINGS,
+  suggestedAutoFreeFallbackModel,
+  ttsConfigForPreset,
 } from '../state/defaults';
 import { label } from './labels';
 
 export type AutoConfigTier = 'max' | 'balanced' | 'lite';
+/** Pilihan kotak "Atur 8 Agent Sekaligus": 3 tingkat auto + 2 preset. */
+export type BulkPlanKind = AutoConfigTier | 'all_mock' | 'all_gemini';
 export type ModelCostClass = 'free' | 'paid' | 'included' | 'mock';
 
 export interface CandidateModel {
@@ -60,13 +70,25 @@ export interface AgentAutoRecommendation {
   capabilityNote?: string;
 }
 
+export interface BulkExtraChange {
+  label: string;
+  previous: string;
+  next: string;
+  changed: boolean;
+}
+
 export interface AutoConfigPlan {
-  tier: AutoConfigTier;
+  tier: BulkPlanKind;
+  title: string;
   generatedAt: string;
   activeProviders: ProviderId[];
   summary: string;
   warnings: string[];
   items: AgentAutoRecommendation[];
+  /** Perubahan di luar 8 agent (suara TTS + slot produksi) untuk preset. */
+  extraChanges: BulkExtraChange[];
+  nextTtsConfig?: TtsConfig;
+  nextProductionConfigs?: ProductionModelConfig[];
 }
 
 export const AUTO_CONFIG_TIERS: Array<{
@@ -76,25 +98,25 @@ export const AUTO_CONFIG_TIERS: Array<{
   strategy: string;
 }> = [
   {
-    id: 'max',
-    title: 'Pintar Maksimal',
-    subtitle: 'Kelas model terbesar berdasarkan nama & harga katalog',
+    id: 'lite',
+    title: 'Gratis',
+    subtitle: 'Prioritas model gratis (:free) & biaya rendah',
     strategy:
-      'Memprioritaskan model kelas flagship berdasarkan nama dan harga katalog (termasuk berbayar yang aktif), konteks besar bila tercantum, serta membedakan model Kepatuhan dan Penulis Naskah.',
+      'Mengutamakan model gratis (:free) atau berbiaya paling rendah yang tetap memenuhi syarat tiap peran agent. Kepatuhan tetap diusahakan beda model dari Penulis Naskah.',
   },
   {
     id: 'balanced',
-    title: 'Menengah',
+    title: 'Seimbang',
     subtitle: 'Seimbang kelas model & biaya',
     strategy:
       'Menempatkan model kelas menengah/besar untuk Riset, Naskah, & Kepatuhan, serta model cepat/hemat untuk Packaging, Visual, & Orkestrator.',
   },
   {
-    id: 'lite',
-    title: 'Biasa Aja',
-    subtitle: 'Prioritas model gratis (:free) & biaya rendah',
+    id: 'max',
+    title: 'Pintar',
+    subtitle: 'Kelas model terbesar berdasarkan nama & harga katalog',
     strategy:
-      'Mengutamakan model gratis (:free) atau berbiaya paling rendah yang tetap memenuhi syarat tiap peran agent.',
+      'Memprioritaskan model kelas flagship berdasarkan nama dan harga katalog (termasuk berbayar yang aktif), konteks besar bila tercantum, serta membedakan model Kepatuhan dan Penulis Naskah.',
   },
 ];
 
@@ -181,7 +203,7 @@ function buildCandidates(
         candidate: {
           providerId: 'custom',
           model: DEFAULT_CUSTOM_MODEL,
-          displayName: `Provider Kustom (${DEFAULT_CUSTOM_MODEL})`,
+          displayName: `Provider Kustom (placeholder: ${DEFAULT_CUSTOM_MODEL})`,
           costClass: 'included',
           contextLength: undefined,
           contextVerified: false,
@@ -195,7 +217,7 @@ function buildCandidates(
       continue;
     }
 
-    if (p.id !== 'openrouter' && p.id !== 'nous' && p.id !== 'apinex') {
+    if (p.id !== 'openrouter' && p.id !== 'nous') {
       continue;
     }
 
@@ -207,6 +229,9 @@ function buildCandidates(
 
     if (validCatalogItems.length === 0) {
       const defModel = defaultModelForProvider(p.id);
+      // Model bawaan kosong (mis. Nous yang belum terverifikasi) = jangan
+      // tawarkan kandidat kosong; user isi sendiri di tab Pengaturan Model.
+      if (!defModel.trim()) continue;
       rawCandidates.push({
         provider: p,
         candidate: {
@@ -433,7 +458,7 @@ function scoreCandidateForAgent(params: {
   }
 
   // 3. Independensi Pemeriksa Kepatuhan vs Penulis Naskah (BP 7.4)
-  if (agentId === 'compliance' && avoidSameAs && tier !== 'lite') {
+  if (agentId === 'compliance' && avoidSameAs) {
     const sameModel =
       candidate.providerId === avoidSameAs.providerId && candidate.model === avoidSameAs.model;
     if (!sameModel) {
@@ -467,7 +492,7 @@ function buildReasonText(params: {
     } else {
       parts.push('Dipilih dari daftar model aktif berdasarkan kapabilitas & kelas harga');
       capabilityNote =
-        'Provider terpilih belum mendukung pencarian web langsung; aktifkan Gemini, OpenRouter, atau APInex jika butuh grounding live.';
+        'Provider terpilih belum mendukung pencarian web langsung; aktifkan Gemini atau OpenRouter jika butuh grounding live.';
     }
   } else if (agentId === 'style_analyst') {
     if (chosen.supportsVideo) {
@@ -544,6 +569,7 @@ function buildConfigForCandidate(
     providerId: candidate.providerId,
     model: candidate.model,
     fallbackModels: fallbackModels.slice(0, 2),
+    autoFreeFallbackModel: suggestedAutoFreeFallbackModel(candidate.providerId),
     temperature: isGemini4 ? null : rec.suggestedTemp,
     maxTokens: Math.min(MAX_TOKENS_LIMIT, rec.maxTokens),
     timeoutMs: Math.min(TIMEOUT_LIMIT_MS, rec.timeoutMs),
@@ -638,6 +664,14 @@ export function buildAutoConfigPlan(params: {
     const previousConfig = currentMap.get(agentId) ?? currentConfigs[0];
     const { chosen, fallbacks } = pickedByAgent.get(agentId)!;
     const nextConfig = buildConfigForCandidate(agentId, chosen, fallbacks);
+    if (chosen.providerId === 'custom') {
+      // Auto-config tidak mengarang base URL: pakai yang sudah diisi user
+      // (agent ini dulu, lalu agent lain), kosong = belum diatur.
+      nextConfig.customBaseUrl =
+        previousConfig.customBaseUrl ||
+        currentConfigs.find((c) => c.customBaseUrl)?.customBaseUrl ||
+        '';
+    }
     const { reason, capabilityNote } = buildReasonText({
       agentId,
       tier,
@@ -701,7 +735,7 @@ export function buildAutoConfigPlan(params: {
     const hasPaidCandidates = candidates.some((c) => c.costClass === 'paid');
     if (tier === 'max' && !hasPaidCandidates && !activeLiveProviders.includes('gemini')) {
       warnings.push(
-        'Hanya model gratis yang terdeteksi di katalog aktif; Pintar Maksimal memilih dari daftar model gratis yang tersedia.'
+        'Hanya model gratis yang terdeteksi di katalog aktif; Pintar memilih dari daftar model gratis yang tersedia.'
       );
     }
     if (!activeLiveProviders.includes('gemini')) {
@@ -709,6 +743,20 @@ export function buildAutoConfigPlan(params: {
         'Google Gemini sedang nonaktif: analisis langsung URL YouTube pada Analis Gaya Visual tidak tersedia (gunakan upload screenshot/key frame).'
       );
     }
+  }
+
+  const complianceItem = items.find((i) => i.agentId === 'compliance');
+  const scriptItem = items.find((i) => i.agentId === 'scriptwriter');
+  if (
+    complianceItem &&
+    scriptItem &&
+    complianceItem.nextConfig.providerId !== 'mock' &&
+    complianceItem.nextConfig.providerId === scriptItem.nextConfig.providerId &&
+    complianceItem.nextConfig.model === scriptItem.nextConfig.model
+  ) {
+    warnings.push(
+      `Kepatuhan sama dengan Penulis Naskah (${scriptItem.nextConfig.model}) karena tidak ada alternatif lain yang layak di katalog/provider aktif saat ini. Pemeriksaan jadi kurang independen — bedakan manual di kartu agent bila ada model lain.`
+    );
   }
 
   const paidCount = items.filter((i) => i.costClass === 'paid').length;
@@ -723,10 +771,124 @@ export function buildAutoConfigPlan(params: {
 
   return {
     tier,
+    title: tierInfo.title,
     generatedAt: new Date().toISOString(),
     activeProviders: activeLiveProviders.length > 0 ? activeLiveProviders : ['mock'],
     summary,
     warnings,
     items,
+    extraChanges: [],
+  };
+}
+
+/**
+ * Rencana pratinjau preset Semua Mock / Semua Gemini, bentuknya sama dengan
+ * rencana auto (modal yang sama). Preset ikut menimpa suara TTS + slot
+ * produksi — perubahan itu ditampilkan sebagai extraChanges, bukan diam-diam.
+ */
+export function buildPresetConfigPlan(params: {
+  preset: 'all_mock' | 'all_gemini';
+  currentConfigs: AgentModelConfig[];
+  currentTtsConfig?: TtsConfig;
+  currentProductionConfigs?: ProductionModelConfig[];
+}): AutoConfigPlan {
+  const { preset, currentConfigs } = params;
+  const title = preset === 'all_mock' ? 'Semua Mock (Simulasi)' : 'Semua Gemini';
+  const currentTts = params.currentTtsConfig ?? DEFAULT_TTS_CONFIG;
+  const currentProduction = mergeProductionModelConfigs(params.currentProductionConfigs);
+  const nextTtsConfig = ttsConfigForPreset(currentTts, preset);
+  const nextProductionConfigs = productionConfigsForPreset(currentProduction, preset);
+  const nextByAgent = new Map(
+    MODEL_PRESETS[preset]().map((c) => [
+      c.agentId,
+      {
+        ...c,
+        customBaseUrl:
+          currentConfigs.find((prev) => prev.agentId === c.agentId)?.customBaseUrl ?? '',
+      },
+    ])
+  );
+
+  const items: AgentAutoRecommendation[] = AGENT_IDS.map((agentId) => {
+    const previousConfig = currentConfigs.find((c) => c.agentId === agentId) ?? currentConfigs[0];
+    const nextConfig = nextByAgent.get(agentId)!;
+    const changed =
+      previousConfig.providerId !== nextConfig.providerId ||
+      previousConfig.model !== nextConfig.model ||
+      previousConfig.jsonMode !== nextConfig.jsonMode ||
+      previousConfig.useSearch !== nextConfig.useSearch ||
+      previousConfig.temperature !== nextConfig.temperature ||
+      JSON.stringify(previousConfig.fallbackModels) !== JSON.stringify(nextConfig.fallbackModels);
+    return {
+      agentId,
+      previousConfig,
+      nextConfig,
+      changed,
+      costClass: preset === 'all_mock' ? 'mock' : 'included',
+      contextVerified: false,
+      reason:
+        preset === 'all_mock'
+          ? 'Mode simulasi lokal tanpa kunci API dan tanpa biaya.'
+          : 'Seluruh agent memakai Google Gemini dengan model bawaan.',
+      capabilityNote:
+        previousConfig.fallbackModels.length > 0
+          ? `Model cadangan sekarang (${previousConfig.fallbackModels.join(', ')}) dihapus.`
+          : undefined,
+    };
+  });
+
+  const fmtTts = (c: TtsConfig) =>
+    `${label(c.providerId)} · model: ${c.model.trim() || '(kosong)'} · suara: ${c.voice.trim() || '(kosong)'} · ${c.format.toUpperCase()}`;
+  const fmtSlot = (c: ProductionModelConfig) =>
+    `${label(c.providerId)} · model: ${c.model.trim() || '(kosong)'} · cadangan: ${c.fallbackModel.trim() || '(kosong)'}`;
+  const extraChanges: BulkExtraChange[] = [
+    {
+      label: 'Suara narasi (TTS)',
+      previous: fmtTts(currentTts),
+      next: fmtTts(nextTtsConfig),
+      changed: JSON.stringify(currentTts) !== JSON.stringify(nextTtsConfig),
+    },
+    ...currentProduction.map((slot) => {
+      const next = nextProductionConfigs.find((c) => c.slotId === slot.slotId) ?? slot;
+      return {
+        label: `Produksi: ${label(slot.slotId)}`,
+        previous: fmtSlot(slot),
+        next: fmtSlot(next),
+        changed: JSON.stringify(slot) !== JSON.stringify(next),
+      };
+    }),
+  ];
+
+  const warnings: string[] = [];
+  const fallbackCount = currentConfigs.reduce((n, c) => n + c.fallbackModels.length, 0);
+  if (fallbackCount > 0) {
+    warnings.push(`${fallbackCount} model cadangan agent akan dihapus oleh preset ini.`);
+  }
+  const extraChanged = extraChanges.filter((e) => e.changed);
+  if (extraChanged.length > 0) {
+    warnings.push(
+      `Preset ini juga mengubah ${extraChanged.length} setelan di luar 8 agent (suara/produksi) — lihat daftar di bawah. Hilangkan centang bila tidak mau ikut diubah.`
+    );
+  }
+  if (preset === 'all_gemini') {
+    warnings.push(
+      'Kepatuhan sama dengan Penulis Naskah karena preset ini menyamakan semua agent ke satu model Gemini. Bedakan manual di kartu agent sesudahnya bila perlu pemeriksaan independen.'
+    );
+  }
+
+  const changedCount = items.filter((i) => i.changed).length;
+  return {
+    tier: preset,
+    title,
+    generatedAt: new Date().toISOString(),
+    activeProviders: [preset === 'all_mock' ? 'mock' : 'gemini'],
+    summary: `Mode ${title}: ${changedCount} dari ${items.length} agent berubah${
+      extraChanged.length > 0 ? `, plus ${extraChanged.length} setelan suara/produksi` : ''
+    }. Tinjau dulu, belum ada yang diterapkan.`,
+    warnings,
+    items,
+    extraChanges,
+    nextTtsConfig,
+    nextProductionConfigs,
   };
 }

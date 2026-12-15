@@ -6,6 +6,8 @@ import { importHistoryToEdl, resolveTargetRenderDimensions, type EdlProject } fr
 import {
   applyQcAutoFixToEdl,
   evaluateFinalQaBlocking,
+  formatOwnMusicLicenseAssetSource,
+  hasValidMusicLicenseProof,
   parseFfmpegVolumeStats,
   parseFfprobeJson,
   runRenderedVideoQc,
@@ -441,4 +443,69 @@ test('RenderQc & UploadMetadata: audio TTS mock valid untuk pipeline (PASS WITH 
   });
   assert.equal(metadata.hasMockTtsAudio, true);
   assert.ok(metadata.copyPasteBlock.includes('bukan suara narasi asli'));
+});
+
+test('Prioritas 1 QC: adegan >1 dialog sah (subtitle satu adegan) tidak selalu REJECT', () => {
+  const base = createSampleEdl('youtube_shorts');
+  const edl: EdlProject = {
+    ...base,
+    totalDurationSec: 6,
+    clips: [
+      {
+        id: 'shot1', track: 'video', layer: 0, startSec: 0, durationSec: 6,
+        sourceType: 'asset', assetId: 'asset_video_1', label: 'Adegan 1',
+        sourceRef: 'production_shot_1', productionShotNo: 1,
+      },
+      {
+        id: 'dlg1', track: 'voice', layer: 0, startSec: 0, durationSec: 3,
+        sourceType: 'asset', assetId: 'asset_dlg_1', text: 'Halo, apa kabar?',
+        sourceRef: 'production_shot_1_dialogue_1', productionShotNo: 1, audioKind: 'dialogue',
+        sentenceTimestamps: [{ sentence: 'Halo, apa kabar?', startSec: 0, endSec: 3, durationSec: 3 }],
+      },
+      {
+        id: 'dlg2', track: 'voice', layer: 0, startSec: 3, durationSec: 3,
+        sourceType: 'asset', assetId: 'asset_dlg_2', text: 'Baik, terima kasih.',
+        sourceRef: 'production_shot_1_dialogue_2', productionShotNo: 1, audioKind: 'dialogue',
+        sentenceTimestamps: [{ sentence: 'Baik, terima kasih.', startSec: 3, endSec: 6, durationSec: 3 }],
+      },
+      {
+        id: 'sub1', track: 'text', layer: 1, startSec: 0, durationSec: 6,
+        sourceType: 'text', text: 'Halo, apa kabar? Baik, terima kasih.', textPosition: 'bottom',
+        sourceRef: 'production_shot_1_dialogue_1', productionShotNo: 1,
+      },
+    ],
+  };
+  const target = resolveTargetRenderDimensions('youtube_shorts', '9:16', '720p');
+  const report = runRenderedVideoQc(makeHealthyProbe(target.width, target.height, 6), edl, target);
+  assert.notEqual(report.verdict, 'REJECT', JSON.stringify(report.findings));
+  assert.equal(report.findings.filter((f) => f.severity === 'high').length, 0, JSON.stringify(report.findings));
+});
+
+test('musik sendiri: pernyataan hak milik + ID + tanggal lolos, klaim tanpa bukti tidak', () => {
+  const recorded = formatOwnMusicLicenseAssetSource({
+    assetId: 'asset_musik_sendiri_1',
+    uploadedAt: '2026-12-11',
+  });
+  assert.ok(recorded.includes('Musik sendiri'), recorded);
+  assert.ok(recorded.includes('hak milik pengunggah'), recorded);
+  assert.equal(hasValidMusicLicenseProof(recorded), true, recorded);
+
+  // Tanpa frasa hak milik pengunggah = bukan bukti.
+  assert.equal(
+    hasValidMusicLicenseProof('Musik sendiri | ID: asset_musik_sendiri_1 | Dibuat: 2026-12-11'),
+    false
+  );
+  // Tanpa ID/tanggal asli = bukan bukti.
+  assert.equal(
+    hasValidMusicLicenseProof(
+      'Musik sendiri | Sumber: file diunggah user, hak milik pengunggah | ID: x | Dibuat: 2026-12-11'
+    ),
+    false
+  );
+  assert.equal(
+    hasValidMusicLicenseProof(
+      'Musik sendiri | Sumber: file diunggah user, hak milik pengunggah | ID: asset_musik_sendiri_1 | Dibuat: kemarin'
+    ),
+    false
+  );
 });

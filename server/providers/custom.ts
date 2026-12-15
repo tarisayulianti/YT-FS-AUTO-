@@ -1,4 +1,4 @@
-import { CUSTOM_PROVIDER_BASE_URL, getEnv } from '../config';
+import { getEnv, resolveCustomProviderBaseUrl } from '../config';
 import {
   combineAbortSignals,
   parseRetryAfterMs,
@@ -28,13 +28,17 @@ export async function callCustomChat(
   req: LLMRequest,
   model: string,
   fetchFn: typeof fetch = fetch,
-  baseUrlOverride: string = CUSTOM_PROVIDER_BASE_URL
+  baseUrlOverride?: string
 ): Promise<LLMResponse> {
-  if (!baseUrlOverride) {
+  // Fail-closed: base URL pilihan user (req/config) hanya dipakai bila
+  // persis ada di allowlist operator server. Tanpa itu fetch tidak pernah
+  // jalan dan CUSTOM_API_KEY tidak pernah dikirim ke URL asing.
+  const baseUrl = resolveCustomProviderBaseUrl(baseUrlOverride ?? req.customBaseUrl);
+  if (!baseUrl) {
     throw new ProviderCallError(
       'capability_missing',
       400,
-      'Provider Kustom tidak tersedia karena belum ada base URL tepercaya pada BASE_URL_ALLOWLIST di server/config.ts.',
+      'Provider Kustom belum bisa dipakai: isi Base URL di Pengaturan Model yang persis sama dengan salah satu URL pada CUSTOM_BASE_URL_ALLOWLIST di environment server.',
       false
     );
   }
@@ -58,7 +62,7 @@ export async function callCustomChat(
     );
   }
 
-  const endpoint = `${baseUrlOverride.replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = `${baseUrl}/chat/completions`;
   const payload: Record<string, unknown> = {
       model,
       messages: [
@@ -93,6 +97,8 @@ export async function callCustomChat(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
+        // Redirect tidak diikuti: tujuan akhir harus tetap URL allowlist.
+        redirect: 'error',
         signal,
       });
 
@@ -206,29 +212,33 @@ export const customProvider: LLMProvider = {
     image: false,
   },
   isAvailable: () => {
-    const hasKey = getEnv().customApiKey.length > 0;
-    const hasAllowlistedUrl = CUSTOM_PROVIDER_BASE_URL.length > 0;
-    return hasKey && hasAllowlistedUrl;
+    const env = getEnv();
+    return env.customApiKey.length > 0 && env.customBaseUrlAllowlist.length > 0;
   },
   isTested: () => false,
   statusNote: () => {
-    if (!CUSTOM_PROVIDER_BASE_URL) {
-      return 'Nonaktif: BASE_URL_ALLOWLIST di server/config.ts belum memiliki URL tepercaya.';
+    const env = getEnv();
+    if (env.customBaseUrlAllowlist.length === 0) {
+      return 'Nonaktif: CUSTOM_BASE_URL_ALLOWLIST di environment server belum berisi base URL tepercaya.';
     }
-    if (!getEnv().customApiKey) {
+    if (!env.customApiKey) {
       return 'Nonaktif: CUSTOM_API_KEY belum tersedia di environment server.';
     }
-    return 'Aktif melalui allowlist server, belum teruji.';
+    return 'Siap: isi Base URL per agent di Pengaturan Model persis seperti allowlist server (daftar URL tidak ditampilkan ke browser).';
   },
 
   async generate(req: LLMRequest, model: string): Promise<LLMResponse> {
     return callCustomChat(req, model);
   },
 
-  async testConnection(model: string): Promise<{ latencyMs: number; message: string }> {
+  async testConnection(
+    model: string,
+    options?: { customBaseUrl?: string }
+  ): Promise<{ latencyMs: number; message: string }> {
     const start = Date.now();
     const res = await this.generate(
       {
+        customBaseUrl: options?.customBaseUrl,
         system: 'Balas singkat.',
         messages: [{ role: 'user', content: 'Balas OK' }],
         schemaId: 'orchestrator',

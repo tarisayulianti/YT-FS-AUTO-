@@ -1,5 +1,24 @@
 import type { JsonMode, ProviderId } from '../../shared/schemas';
-import type { SchemaId } from '../../shared/agentSchemas';
+import type {
+  ActorProfile,
+  ProductionScriptSource,
+  ScriptwriterActorBrief,
+} from '../../shared/production';
+import type {
+  AnalystGateFacts,
+  ComplianceActorFact,
+  ComplianceGateFacts,
+  OrchestratorGateFacts,
+  PackagingGateFacts,
+  SchemaId,
+  ScriptwriterEpisodeMemoryFacts,
+  ScriptwriterRevisionFacts,
+  ScriptwriterStyleFacts,
+  StyleAnalystGateFacts,
+  VisualGateFacts,
+} from '../../shared/agentSchemas';
+import type { ResearchBrief } from '../../shared/researchContext';
+import type { ContentMode } from '../../shared/contentMode';
 import type { ApiErrorCode, ProviderCapabilities } from '../../shared/api';
 
 export interface LLMMessage {
@@ -24,7 +43,57 @@ export interface LLMRequest {
   useSearch: boolean;
   timeoutMs: number;
   media?: LLMMediaItem[];
+  /**
+   * Aktor terpilih pada run visual (metadata saja, tanpa foto). Hanya dipakai
+   * provider Mock untuk menyusun productionPlan simulasi berlabel; provider
+   * nyata menerima aktor lewat prompt + foto lewat `media` bila mendukung.
+   */
+  visualActorProfiles?: ActorProfile[];
+  /** Naskah input visual; hanya dipakai provider Mock menyusun rencana dari naskah. */
+  visualScript?: ProductionScriptSource;
+  /** Gaya/revisi Sutradara; hanya provider Mock yang memakainya terstruktur. */
+  visualStyleSummary?: VisualGateFacts['styleSummary'];
+  visualRevisionFeedback?: VisualGateFacts['revisionFeedback'];
+  /** Brief riset input Penulis; hanya dipakai provider Mock agar simulasi mencerminkan konteks riset. Provider nyata menerimanya lewat prompt. */
+  scriptwriterResearchBrief?: ResearchBrief;
+  /** Ringkasan aktor input Penulis; hanya dipakai provider Mock menyusun naskah drama simulasi. Provider nyata menerimanya lewat prompt. */
+  scriptwriterActors?: ScriptwriterActorBrief[];
+  /** Gaya/memori/revisi Penulis; hanya provider Mock yang memakainya terstruktur. */
+  scriptwriterStyleHints?: ScriptwriterStyleFacts;
+  scriptwriterEpisodeMemory?: ScriptwriterEpisodeMemoryFacts;
+  scriptwriterRevisionFeedback?: ScriptwriterRevisionFacts;
+  /** Fakta konsen aktor input Kepatuhan; hanya dipakai provider Mock agar checks simulasi menyebut aktornya. Provider nyata menerimanya lewat prompt. */
+  complianceActors?: ComplianceActorFact[];
+  /** Fakta paket Kepatuhan; hanya provider Mock yang memakainya terstruktur. */
+  complianceContext?: ComplianceGateFacts;
+  /** Video input mode audit; hanya provider Mock yang memakainya terstruktur. */
+  auditVideos?: Array<{ title: string; summary?: string }>;
+  /** Fakta audit Packaging; hanya provider Mock yang memakainya terstruktur. */
+  packagingContext?: PackagingGateFacts;
+  /** Fakta checklist Orkestrator; hanya provider Mock yang memakainya terstruktur. */
+  orchestratorContext?: OrchestratorGateFacts;
+  /** Fakta data tempelan Analis; hanya dipakai provider Mock yang memakainya terstruktur. */
+  analystContext?: AnalystGateFacts;
+  /** Fakta bukti referensi Analis Gaya; hanya dipakai provider Mock. */
+  styleAnalystContext?: StyleAnalystGateFacts;
+  /**
+   * Konteks drama Periset/Packaging (nama aktor + label seri); hanya
+   * dipakai provider Mock menyusun simulasi drama berlabel. Provider
+   * nyata menerimanya lewat prompt input.
+   */
+  dramaContext?: {
+    contentMode: ContentMode;
+    actorNames: string[];
+    seriesLabel?: string;
+    topic?: string;
+  };
+  /** Mode konten eksplisit user; hanya dipakai provider Mock memilih simulasi. */
+  contentMode?: ContentMode;
+  /** Platform target; hanya dipakai provider Mock (rasio/pacing rencana). */
+  targetPlatform?: string;
   signal?: AbortSignal;
+  /** Base URL Provider Kustom pilihan user; provider memvalidasinya ke allowlist server. */
+  customBaseUrl?: string;
   promptNonce?: string;
   searchQuery?: string;
 }
@@ -47,7 +116,10 @@ export interface LLMProvider {
   isTested: () => boolean;
   statusNote: () => string;
   generate: (req: LLMRequest, model: string) => Promise<LLMResponse>;
-  testConnection: (model: string) => Promise<{ latencyMs: number; message: string }>;
+  testConnection: (
+    model: string,
+    options?: { customBaseUrl?: string }
+  ) => Promise<{ latencyMs: number; message: string }>;
 }
 
 export type ProviderErrorKind =

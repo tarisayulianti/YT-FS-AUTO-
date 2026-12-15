@@ -9,6 +9,7 @@ import {
 import type { ChannelProfile, PipelineRun } from './schemas';
 
 const baseProfile: ChannelProfile = {
+  contentMode: 'faceless',
   niche: 'Technology',
   sensitiveNiche: false,
   audience: { ageRange: '18-35', interests: ['tech'], level: 'general' },
@@ -61,15 +62,17 @@ test('Workflow v2 registers all steps including Stage 3 (draft/final title, meta
   assert.ok(ids.includes('shorts_qa'));
   assert.ok(ids.includes('analytics_loop'));
 
-  const steps = mapPipelineToWorkflowV2(null, baseProfile, false, false, null);
+  const steps = mapPipelineToWorkflowV2(null, baseProfile, false, false, null, {
+    profileConfigured: true,
+  });
   assert.equal(steps.length, WORKFLOW_V2_STEPS_DEFINITION.length);
-  assert.equal(steps[0].status, 'pass'); // setup_channel
-  assert.equal(steps[1].status, 'pass'); // niche_validation (Shorts 30/60/90)
+  assert.equal(steps[0].status, 'pass'); // setup_channel (profil tersimpan)
+  assert.equal(steps[1].status, 'pending'); // ambang terisi bukan bukti validasi lulus
   assert.ok(steps[1].detail?.includes('Shorts'));
   assert.ok(steps[1].detail?.includes('30'));
   assert.ok(steps[1].detail?.includes('60'));
   assert.ok(steps[1].detail?.includes('90'));
-  assert.equal(isWorkflowBlocked(steps), false);
+  assert.equal(isWorkflowBlocked(steps), true); // niche pending memblokir klaim lulus
 
   const unconfiguredSteps = mapPipelineToWorkflowV2(null, baseProfile, false, false, null, {
     nicheThresholds: {
@@ -190,7 +193,7 @@ test('deriveWorkflowAssetPresence membaca kehadiran aset dari EDL + IndexedDB', 
   // Aset audio ada tapi tidak tertaut ke klip voice -> TTS tetap false.
   assert.deepEqual(
     deriveWorkflowAssetPresence(edl, [{ id: 'asset_music_1', kind: 'audio' }]),
-    { hasTtsAssets: false, hasMediaAssets: true }
+    { hasTtsAssets: false, hasMediaAssets: false }
   );
 
   // Tanpa EDL -> TTS false, aset tetap terhitung.
@@ -221,7 +224,7 @@ test('Dua halaman dengan state identik menghasilkan status langkah yang identik'
   const liveById = new Map(fromStudioVideo.map((s) => [s.id, s]));
   assert.equal(liveById.get('rakit_video')?.status, 'pending');
   assert.equal(liveById.get('tts_generation')?.status, 'pending');
-  assert.equal(liveById.get('upload_metadata')?.status, 'pass');
+  assert.equal(liveById.get('upload_metadata')?.status, 'pending');
   assert.equal(liveById.get('shorts_qa')?.status, 'fail');
 });
 
@@ -245,4 +248,30 @@ test('Render yang belum bisa dicek di halaman ini Pending dengan detail jujur', 
   const knownById = new Map(known.map((s) => [s.id, s]));
   assert.equal(knownById.get('render_qc')?.status, 'pending');
   assert.ok(!knownById.get('render_qc')?.detail?.includes('belum dicek di halaman ini'));
+});
+
+
+test('Audit High/Medium: script QA ketat, niche butuh data, Shorts gagal memblokir export', () => {
+  const run = makeDoneRun('completed');
+  run.steps.scriptwriter.result = {
+    output: {
+      script: [{ section: 'Hook', narration: 'Halo', onScreenText: '', durationSec: 9 }],
+    },
+  } as never;
+  const steps = mapPipelineToWorkflowV2(run, baseProfile, true, true, 'PASS', {
+    hasMetadata: true,
+    shortsQaStatus: 'fail',
+    isShortsTarget: true,
+  });
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  assert.equal(byId.get('script_qa')?.status, 'fail');
+  assert.equal(byId.get('niche_validation')?.status, 'pending');
+  assert.equal(byId.get('export_center')?.status, 'blocked');
+  assert.equal(byId.get('publish_ready')?.status, 'blocked');
+
+  const longForm = mapPipelineToWorkflowV2(run, baseProfile, true, true, 'PASS', {
+    shortsQaStatus: 'fail',
+    isShortsTarget: false,
+  });
+  assert.equal(new Map(longForm.map((s) => [s.id, s])).get('shorts_qa')?.status, 'skipped');
 });

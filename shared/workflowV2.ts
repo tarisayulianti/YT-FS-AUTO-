@@ -38,30 +38,55 @@ export const WORKFLOW_V2_STEPS_DEFINITION: Omit<WorkflowStepV2, 'status' | 'deta
 ];
 
 export interface WorkflowV2Stage3Options {
+  /**
+   * Bukti profil channel benar-benar tersimpan (state.profileConfigured).
+   * Profil bawaan/preset memang sudah terisi, jadi tanpa flag ini langkah
+   * setup tidak boleh pass.
+   */
+  profileConfigured?: boolean;
   hasFinalTitle?: boolean;
   hasMetadata?: boolean;
+  hasMetadataReviewed?: boolean;
   shortsQaStatus?: 'pass' | 'fail' | null;
   analyticsCount?: number;
   nicheThresholds?: NicheValidationThresholds;
+  nicheValidationStatus?: 'pass' | 'fail' | 'pending' | null;
+  nicheValidationDetail?: string;
+  /** Alasan export final terblokir (dari evaluateExportGate) bila render sudah ada. */
+  exportBlockers?: readonly string[];
+  isShortsTarget?: boolean;
   hasTtsAssets?: boolean;
   hasMediaAssets?: boolean;
   ttsFailed?: boolean;
 }
 
-import type { PipelineRun, ChannelProfile } from './schemas';
-import type { ScriptwriterOutput } from './agentSchemas';
+import { ChannelProfileSchema, type PipelineRun, type ChannelProfile } from './schemas';
+import {
+  hookMaxSecForPlatform,
+  isShortFormPlatform,
+  scriptTotalDurationViolation,
+  type OrchestratorOutput,
+  type ScriptwriterOutput,
+} from './agentSchemas';
 import {
   NICHE_VALIDATION_THRESHOLDS_CONFIG,
   isNicheValidationConfigured,
   type NicheValidationThresholds,
 } from './nicheValidationConfig';
 
-function checkScriptIndependentQa(script?: ScriptwriterOutput | null): boolean {
+function checkScriptIndependentQa(
+  script?: ScriptwriterOutput | null,
+  targetPlatform?: string | null
+): boolean {
   if (!script || !script.script || script.script.length === 0) return false;
   const firstSec = script.script[0];
-  const hasHook = firstSec && firstSec.durationSec <= 5 && firstSec.narration.trim().length > 0;
+  const hasHook =
+    firstSec &&
+    firstSec.durationSec <= hookMaxSecForPlatform(targetPlatform) &&
+    firstSec.narration.trim().length > 0;
   const hasContent = script.script.every((s) => s.narration.trim().length > 0 && s.onScreenText.trim().length > 0);
-  return Boolean(hasHook && hasContent || (script.script.length > 0 && script.script[0].narration.trim().length > 0));
+  const totalOk = scriptTotalDurationViolation(script.script, targetPlatform) === null;
+  return Boolean(hasHook && hasContent && totalOk);
 }
 
 /**
@@ -88,7 +113,10 @@ export function deriveWorkflowAssetPresence(
     const asset = byId.get(clip.assetId);
     return Boolean(asset && asset.kind === 'audio');
   });
-  return { hasTtsAssets, hasMediaAssets: assets.length > 0 };
+  return {
+    hasTtsAssets,
+    hasMediaAssets: assets.some((a) => a.kind === 'video' || a.kind === 'image'),
+  };
 }
 
 export function mapPipelineToWorkflowV2(
@@ -99,10 +127,20 @@ export function mapPipelineToWorkflowV2(
   qcVerdict?: string | null,
   stage3?: WorkflowV2Stage3Options
 ): WorkflowStepV2[] {
-  const profileConfigured = Boolean(profile && profile.niche?.trim());
+  const profileSaved = stage3?.profileConfigured === true;
+  const profileValid = Boolean(
+    profile &&
+      ChannelProfileSchema.safeParse(profile).success &&
+      profile.niche.trim() &&
+      (profile.niche !== 'Lainnya' || profile.customNiche?.trim())
+  );
+  const profileConfigured = profileSaved && profileValid;
   const thresholds = stage3?.nicheThresholds ?? NICHE_VALIDATION_THRESHOLDS_CONFIG;
   const nicheConfigured = isNicheValidationConfigured(thresholds);
   const qcBlocked = qcVerdict === 'REJECT';
+  const qcPassed = qcVerdict === 'PASS' || qcVerdict === 'PASS WITH WARNINGS';
+  const shortsBlocked = stage3?.isShortsTarget !== false && stage3?.shortsQaStatus === 'fail';
+  const exportGateBlocked = Boolean(stage3?.exportBlockers && stage3.exportBlockers.length > 0);
 
   const getStepState = (stepId: string): WorkflowStepStatusV2 => {
     if (!run) return 'pending';
@@ -124,17 +162,45 @@ export function mapPipelineToWorkflowV2(
     switch (def.id) {
       case 'setup_channel':
         status = profileConfigured ? 'pass' : 'not-configured';
-        detail = profileConfigured ? 'Channel terkonfigurasi' : 'Belum diatur';
+        detail = profileConfigured
+          ? 'Profil channel tersimpan & terkonfigurasi'
+          : profileSaved
+            ? 'Profil tersimpan belum lengkap/valid — lengkapi di Setup Channel'
+            : 'Profil belum disimpan — simpan di Setup Channel dulu';
         break;
       case 'niche_validation':
-        status = nicheConfigured ? 'pass' : 'not-configured';
-        detail = nicheConfigured
-          ? `Shorts: APV >= ${thresholds.minApvPct}%, Retensi 3-5s >= ${thresholds.minRetentionEarlyPct}%, Kompetisi <= ${thresholds.maxCompetitionScore}`
-          : 'Belum dikonfigurasi (TODO)';
+        if (!nicheConfigured) {
+          status = 'not-configured';
+          detail = 'Belum dikonfigurasi (TODO)';
+        } else if (stage3?.nicheValidationStatus === 'pass') {
+          // Skor kompetisi kini dihitung aplikasi sebagai proxy dari data
+          // analitik tercatat (computeCompetitionScore), jadi klaim pass
+          // dari evaluateNicheValidation sudah berdasar tiga ambang.
+          status = 'pass';
+          detail = stage3.nicheValidationDetail ?? 'Validasi niche lulus ambang (APV, retensi 3-5s, skor kompetisi).';
+        } else if (stage3?.nicheValidationStatus === 'fail') {
+          status = 'fail';
+          detail = stage3.nicheValidationDetail ?? 'Data validasi belum lulus ambang niche';
+        } else {
+          status = 'pending';
+          detail =
+            stage3?.nicheValidationDetail ??
+            `Ambang Shorts terisi (APV >= ${thresholds.minApvPct}%, Retensi 3-5s >= ${thresholds.minRetentionEarlyPct}%, Kompetisi <= ${thresholds.maxCompetitionScore}); belum ada data validasi — belum bisa diklaim lulus`;
+        }
         break;
-      case 'researcher':
-        status = run?.input.includeResearch ? getStepState('researcher') : 'skipped';
+      case 'researcher': {
+        const researcherState = getStepState('researcher');
+        if (researcherState !== 'pending') {
+          status = researcherState;
+          if (status === 'skipped') {
+            detail = run?.steps.researcher.error ?? 'Langkah Periset dilewati';
+          }
+        } else {
+          status = run?.input.includeResearch ? 'pending' : 'skipped';
+          if (status === 'skipped') detail = 'Periset tidak disertakan pada run ini';
+        }
         break;
+      }
       case 'title_thumbnail_draft':
         if (run?.input.draftTitleThumbnail) {
           status = 'pass';
@@ -142,6 +208,9 @@ export function mapPipelineToWorkflowV2(
         } else if (getStepState('scriptwriter') === 'pass') {
           status = 'skipped';
           detail = 'Langsung dari topik tanpa draft terpisah';
+        } else if (getStepState('scriptwriter') === 'skipped') {
+          status = 'skipped';
+          detail = 'Penulis dilewati; draft judul/thumbnail tidak dibuat';
         } else {
           status = 'pending';
         }
@@ -151,11 +220,18 @@ export function mapPipelineToWorkflowV2(
         break;
       case 'script_qa': {
         const swState = getStepState('scriptwriter');
-        if (swState === 'pass' && checkScriptIndependentQa(scriptOutput)) {
+        const hookMax = hookMaxSecForPlatform(run?.input.targetPlatform);
+        if (swState === 'pass' && checkScriptIndependentQa(scriptOutput, run?.input.targetPlatform)) {
           status = 'pass';
-          detail = 'QA naskah independen (fakta, orisinalitas, hook) lulus';
+          detail = `QA struktur naskah lulus (hook <=${hookMax} detik${isShortFormPlatform(run?.input.targetPlatform) ? ', total <=60 detik' : ''}, narasi & teks layar lengkap); fakta/orisinalitas dinilai gerbang kepatuhan`;
+        } else if (swState === 'pass') {
+          status = 'fail';
+          detail = `QA struktur naskah gagal (hook >${hookMax} detik${isShortFormPlatform(run?.input.targetPlatform) ? ', total >60 detik,' : ''} atau narasi/teks layar kosong)`;
         } else if (swState === 'fail') {
           status = 'fail';
+        } else if (swState === 'skipped') {
+          status = 'skipped';
+          detail = 'Penulis dilewati; QA naskah tidak dijalankan';
         } else {
           status = 'pending';
           detail = 'QA naskah belum dijalankan secara independen';
@@ -164,28 +240,88 @@ export function mapPipelineToWorkflowV2(
       }
       case 'visual':
         status = getStepState('visual');
+        if (status === 'skipped') {
+          detail = run?.steps.visual.error ?? 'Langkah visual dilewati pengguna';
+        }
         break;
       case 'title_thumbnail_final':
-        if (stage3?.hasFinalTitle || getStepState('packaging') === 'pass') {
+        // Pass HANYA dengan bukti judul+thumbnail final tersimpan
+        // (hasFinalTitle dari marker riwayat). Packaging selesai saja
+        // bukan bukti final ditetapkan.
+        if (stage3?.hasFinalTitle) {
           status = 'pass';
-          detail = stage3?.hasFinalTitle ? 'Judul final disimpan ke riwayat' : 'Mengikuti paket packaging';
+          detail = 'Judul+thumbnail final tersimpan sebagai bukti di riwayat';
+        } else if (getStepState('packaging') === 'skipped') {
+          status = 'skipped';
+          detail = 'Packaging dilewati pengguna — judul final belum ada';
+        } else if (getStepState('packaging') === 'fail') {
+          status = 'fail';
+          detail = 'Packaging gagal — judul final belum ada';
+        } else if (getStepState('packaging') === 'pass') {
+          status = 'pending';
+          detail = 'Packaging selesai, judul+thumbnail final belum ditetapkan/disimpan';
         } else {
           status = 'pending';
+          detail = 'Judul+thumbnail final belum ada';
         }
         break;
       case 'packaging':
         status = getStepState('packaging');
-        break;
-      case 'compliance':
-        status = getStepState('compliance');
-        if (run && run.steps.compliance.status === 'done' && run.complianceRounds.length > 0) {
-          const lastV = run.complianceRounds[run.complianceRounds.length - 1];
-          if (lastV.verdict === 'reject') status = 'fail';
+        if (status === 'skipped') {
+          detail = run?.steps.packaging.error ?? 'Langkah packaging dilewati pengguna';
         }
         break;
-      case 'orchestrator':
-        status = getStepState('orchestrator');
+      case 'compliance': {
+        status = getStepState('compliance');
+        if (status === 'skipped') {
+          detail = run?.steps.compliance.error ?? 'Kepatuhan dilewati — belum diperiksa';
+        } else if (run && run.steps.compliance.status === 'done') {
+          // Pass hanya bila verdict terakhir benar-benar pass. Revise
+          // berarti perlu revisi (belum lulus), reject gagal, dan done
+          // tanpa verdict bukan bukti lulus.
+          const rounds = run.complianceRounds ?? [];
+          const lastRoundVerdict = rounds[rounds.length - 1]?.verdict;
+          const outputVerdict = (
+            run.steps.compliance.result?.output as
+              | { verdict?: string }
+              | undefined
+          )?.verdict;
+          const verdict = lastRoundVerdict ?? outputVerdict;
+          if (verdict === 'pass' && outputVerdict !== 'revise' && outputVerdict !== 'reject') {
+            status = 'pass';
+            detail = 'Verdict Kepatuhan: pass';
+          } else if (verdict === 'revise' || outputVerdict === 'revise') {
+            status = 'fail';
+            detail = 'Verdict Kepatuhan: revise — perlu revisi, belum lulus';
+          } else if (verdict === 'reject' || outputVerdict === 'reject') {
+            status = 'fail';
+            detail = 'Verdict Kepatuhan: reject — tidak lulus';
+          } else {
+            status = 'pending';
+            detail = 'Kepatuhan selesai tanpa verdict tercatat — belum bisa diklaim lulus';
+          }
+        }
         break;
+      }
+      case 'orchestrator': {
+        status = getStepState('orchestrator');
+        const orch = run?.steps.orchestrator?.result?.output as OrchestratorOutput | undefined;
+        if (orch?.decision === 'blocked') {
+          status = 'blocked';
+          detail =
+            orch.blockers && orch.blockers.length > 0
+              ? `Keputusan Orkestrator: blocked — ${orch.blockers.join('; ')}`
+              : 'Keputusan Orkestrator: blocked';
+        } else if (orch?.decision === 'ready' && status === 'pass') {
+          detail = 'Keputusan Orkestrator: ready';
+        } else if (status === 'pass') {
+          status = 'pending';
+          detail = 'Orkestrator selesai tanpa keputusan ready tercatat — belum bisa diklaim lulus';
+        } else if (status === 'skipped') {
+          detail = run?.steps.orchestrator.error ?? 'Orkestrator dilewati';
+        }
+        break;
+      }
       case 'rakit_video':
         if (!hasEdl) {
           status = 'pending';
@@ -219,11 +355,14 @@ export function mapPipelineToWorkflowV2(
         if (qcBlocked) {
           status = 'fail';
           detail = 'Diblokir QA Final (REJECT)';
-        } else if (hasRenderedVideo) {
+        } else if (hasRenderedVideo && qcPassed) {
           status = 'pass';
         } else if (hasRenderedVideo === undefined) {
           status = 'pending';
           detail = 'Status render belum dicek di halaman ini';
+        } else if (hasRenderedVideo) {
+          status = 'pending';
+          detail = 'Video sudah dirender, verdict QC belum lulus';
         } else {
           status = 'pending';
           detail = 'Video belum dirender';
@@ -233,16 +372,22 @@ export function mapPipelineToWorkflowV2(
         if (qcBlocked) {
           status = 'blocked';
           detail = 'Tertahan QA Final REJECT';
-        } else if (stage3?.hasMetadata) {
+        } else if (stage3?.hasMetadataReviewed) {
           status = 'pass';
-          detail = 'Teks metadata siap salin manual';
+          detail = 'Metadata sudah ditinjau/disalin manual';
+        } else if (stage3?.hasMetadata) {
+          status = 'pending';
+          detail = 'Metadata sudah dihasilkan, belum ditinjau/disalin';
         } else {
           status = 'pending';
           detail = 'Metadata belum digenerate/disimpan';
         }
         break;
       case 'shorts_qa':
-        if (qcBlocked) {
+        if (stage3?.isShortsTarget === false) {
+          status = 'skipped';
+          detail = 'Bukan target Shorts';
+        } else if (qcBlocked) {
           status = 'blocked';
         } else if (stage3?.shortsQaStatus === 'pass') {
           status = 'pass';
@@ -254,10 +399,14 @@ export function mapPipelineToWorkflowV2(
         }
         break;
       case 'export_center':
-        if (qcBlocked) {
+        if (qcBlocked || shortsBlocked || exportGateBlocked) {
           status = 'blocked';
-          detail = 'Export MP4 diblokir QA Final';
-        } else if (hasRenderedVideo) {
+          detail = qcBlocked
+            ? 'Export MP4 final diblokir QA Final'
+            : shortsBlocked
+              ? 'Export final diblokir Shorts QA gagal'
+              : `Export final diblokir: ${stage3?.exportBlockers?.[0]}`;
+        } else if (hasRenderedVideo && qcPassed) {
           status = 'pass';
         } else if (hasRenderedVideo === undefined) {
           status = 'pending';
@@ -267,9 +416,14 @@ export function mapPipelineToWorkflowV2(
         }
         break;
       case 'publish_ready':
-        if (qcBlocked) {
+        if (qcBlocked || shortsBlocked || exportGateBlocked) {
           status = 'blocked';
-        } else if (hasRenderedVideo && (qcVerdict === 'PASS' || qcVerdict === 'PASS WITH WARNINGS')) {
+          detail = qcBlocked
+            ? 'Diblokir QA Final REJECT'
+            : shortsBlocked
+              ? 'Diblokir Shorts QA gagal'
+              : `Diblokir export final: ${stage3?.exportBlockers?.[0]}`;
+        } else if (hasRenderedVideo && qcPassed) {
           status = 'pass';
         } else {
           status = 'pending';
@@ -291,7 +445,9 @@ export function mapPipelineToWorkflowV2(
       }
     }
 
-    if (run?.status === 'blocked' && (status === 'fail' || status === 'pending')) {
+    // Run blocked: langkah yang belum jalan tampil Blocked, tetapi
+    // Fail/Skipped/Pass yang sudah terjadi tampil apa adanya.
+    if (run?.status === 'blocked' && (status === 'pending' || status === 'running')) {
       status = 'blocked';
     }
 
@@ -301,6 +457,23 @@ export function mapPipelineToWorkflowV2(
 
 export function isWorkflowBlocked(steps: readonly WorkflowStepV2[]): boolean {
   return steps.some(
-    (s) => s.status === 'fail' || s.status === 'blocked' || s.status === 'not-configured'
+    (s) =>
+      s.status === 'fail' ||
+      s.status === 'blocked' ||
+      s.status === 'not-configured' ||
+      // Validasi niche pending = belum bisa diklaim lulus, jadi memblokir klaim workflow lulus.
+      (s.id === 'niche_validation' && s.status === 'pending')
   );
+}
+
+/** Jumlah langkah yang benar-benar Pass (skipped/blocked tidak dihitung). */
+export function workflowV2PassCount(steps: readonly WorkflowStepV2[]): number {
+  return steps.filter((s) => s.status === 'pass').length;
+}
+
+/** 19/19 hanya bila SEMUA langkah benar-benar Pass. */
+export function isWorkflowV2FullyPassed(
+  steps: readonly WorkflowStepV2[]
+): boolean {
+  return steps.length > 0 && steps.every((s) => s.status === 'pass');
 }

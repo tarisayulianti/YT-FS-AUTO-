@@ -2,7 +2,7 @@ import React from 'react';
 import { AlertTriangle, ShieldAlert, X } from 'lucide-react';
 
 export interface BannerProps {
-  tone: 'danger' | 'warning' | 'info';
+  tone: 'danger' | 'warning' | 'info' | 'muted';
   title: string;
   message: string;
   action?: React.ReactNode;
@@ -21,6 +21,8 @@ export const Banner: React.FC<BannerProps> = ({
       ? 'border-rose-500/40 bg-rose-950/70 text-rose-100'
       : tone === 'warning'
       ? 'border-amber-500/40 bg-amber-950/60 text-amber-100'
+      : tone === 'muted'
+      ? 'border-slate-800 bg-slate-900/60 text-slate-300'
       : 'border-sky-500/40 bg-sky-950/50 text-sky-100';
 
   const Icon = tone === 'danger' ? ShieldAlert : AlertTriangle;

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   NICHE_VALIDATION_THRESHOLDS_CONFIG,
   NicheValidationThresholdsSchema,
+  buildHouseThresholdsBrief,
+  computeCompetitionScore,
+  evaluateNicheValidation,
   isNicheValidationConfigured,
 } from './nicheValidationConfig';
 import { VideoAnalyticsEntrySchema } from './analyticsLoop';
@@ -74,6 +77,67 @@ test('NicheValidationThresholdsSchema menolak angka di luar rentang 0-100', () =
     }).success,
     true
   );
+});
+
+test('computeCompetitionScore adalah proxy data sendiri: % video layak di bawah ambang APV', () => {
+  const entries = [
+    { avgViewPercent: 10, retentionEarlyPercent: 70, impressions: 5000 },
+    { avgViewPercent: 20, retentionEarlyPercent: 70, impressions: 5000 },
+    { avgViewPercent: 50, retentionEarlyPercent: 70, impressions: 5000 },
+    { avgViewPercent: 80, retentionEarlyPercent: 70, impressions: 5000 },
+  ];
+  const result = computeCompetitionScore(entries);
+  assert.equal(result.total, 4);
+  assert.equal(result.belowThreshold, 2);
+  assert.equal(result.score, 50);
+
+  assert.equal(computeCompetitionScore([]).score, null);
+  assert.equal(
+    computeCompetitionScore(entries, { minApvPct: null, minRetentionEarlyPct: 60, maxCompetitionScore: 90 }).score,
+    null
+  );
+});
+
+test('evaluateNicheValidation bisa pass bila ketiga ambang lulus (APV, retensi, kompetisi)', () => {
+  const good = { avgViewPercent: 55, retentionEarlyPercent: 70, impressions: 5000 };
+  const result = evaluateNicheValidation([good, good, good]);
+  assert.equal(result.status, 'pass');
+  assert.equal(result.competitionScore, 0);
+  assert.match(result.detail, /skor kompetisi 0/);
+  assert.match(result.competitionDetail, /proxy dari data sendiri/);
+  assert.match(result.competitionDetail, /bukan skor kompetitor pasar/);
+});
+
+test('evaluateNicheValidation gagal bila skor kompetisi proxy di atas ambang', () => {
+  const entries = [
+    { avgViewPercent: 10, retentionEarlyPercent: 70, impressions: 5000 },
+    { avgViewPercent: 20, retentionEarlyPercent: 70, impressions: 5000 },
+    { avgViewPercent: 35, retentionEarlyPercent: 70, impressions: 5000 },
+    { avgViewPercent: 80, retentionEarlyPercent: 70, impressions: 5000 },
+    { avgViewPercent: 90, retentionEarlyPercent: 70, impressions: 5000 },
+  ];
+  // Median APV 35 dan retensi lulus, tapi skor kompetisi 40 > ambang 20.
+  const result = evaluateNicheValidation(entries, {
+    minApvPct: 30,
+    minRetentionEarlyPct: 60,
+    maxCompetitionScore: 20,
+  });
+  assert.equal(result.status, 'fail');
+  assert.equal(result.competitionScore, 40);
+});
+
+test('evaluateNicheValidation tetap pending bila sampel belum cukup — skor kompetisi null', () => {
+  const good = { avgViewPercent: 55, retentionEarlyPercent: 70, impressions: 5000 };
+  const result = evaluateNicheValidation([good, good]);
+  assert.equal(result.status, 'pending');
+  assert.equal(result.competitionScore, null);
+  assert.match(result.competitionDetail, /belum terhitung/);
+});
+
+test('buildHouseThresholdsBrief menjelaskan skor kompetisi sebagai proxy data sendiri', () => {
+  const brief = buildHouseThresholdsBrief();
+  assert.match(brief.competitionNote, /proxy dari data sendiri/);
+  assert.match(brief.competitionNote, /jangan mengarang skor kompetisi/);
 });
 
 test('VideoAnalyticsEntrySchema menolak retentionEarlyPercent dan avgViewPercent di luar rentang 0-100', () => {

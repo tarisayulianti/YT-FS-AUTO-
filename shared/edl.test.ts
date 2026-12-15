@@ -7,10 +7,22 @@ import { SAMPLE_PROFILE_FOR_TEST } from './agentInputs';
 import type { PackagingOutput, ScriptwriterOutput, VisualOutput } from './agentSchemas';
 import {
   EdlProjectSchema,
+  attachKeyframeAssetsToEdl,
   importHistoryToEdl,
   resolveColorGradingFilter,
   selectApplicableKnowledgeBlocks,
 } from './edl';
+import { buildMockProductionPlan, type ActorProfile } from './production';
+
+const PLAN_ACTOR: ActorProfile = {
+  id: 'raka',
+  characterName: 'Raka',
+  appearance: 'Pria Indonesia dewasa, rambut hitam pendek',
+  wardrobe: 'Kaos hitam dan jaket denim',
+  voiceId: 'voice-raka-1',
+  referencePhotos: [{ assetId: 'foto-raka-utama', role: 'primary', angle: 'front' }],
+  consentConfirmed: true,
+};
 import {
   extractSubtitleCuesFromEdl,
   extractSubtitleCuesFromScript,
@@ -251,6 +263,19 @@ test('importHistoryToEdl mengonversi naskah, shotList, voiceDirection, Pengetahu
   assert.equal(ttBlocks.includes('yt_shorts'), false);
 });
 
+test('importHistoryToEdl membawa voiceSource episode dari input riwayat, dan EDL lama tanpa voiceSource tetap valid', () => {
+  const withVoice = makeSampleHistoryEntry('youtube_shorts');
+  withVoice.input = { ...withVoice.input, voiceSource: 'elevenlabs' };
+  withVoice.run.input = { ...withVoice.run.input, voiceSource: 'elevenlabs' };
+  const edlEleven = importHistoryToEdl(withVoice, { knowledge: DEFAULT_KNOWLEDGE });
+  assert.equal(edlEleven.voiceSource, 'elevenlabs');
+
+  const legacy = makeSampleHistoryEntry('youtube_shorts');
+  const edlLegacy = importHistoryToEdl(legacy, { knowledge: DEFAULT_KNOWLEDGE });
+  assert.equal(edlLegacy.voiceSource, undefined);
+  assert.equal(EdlProjectSchema.safeParse(edlLegacy).success, true);
+});
+
 test('importHistoryToEdl menolak entri riwayat yang tidak memiliki output scriptwriter maupun visual', () => {
   const emptyEntry = makeSampleHistoryEntry('tiktok');
   emptyEntry.run.steps.scriptwriter = { status: 'idle' };
@@ -400,4 +425,92 @@ test('importHistoryToEdl tidak mengonfirmasi aiLabelConfirmed maupun contentPoli
   const edl = importHistoryToEdl(entry, { knowledge: DEFAULT_KNOWLEDGE });
   assert.equal(edl.aiLabelConfirmed, undefined);
   assert.equal(edl.contentPolicyConfirmed, undefined);
+});
+
+function makePlanHistoryEntry(): HistoryEntry {
+  const base = makeSampleHistoryEntry('youtube_shorts');
+  const visualWithPlan = {
+    ...(FIXTURES.visual as VisualOutput),
+    productionPlan: buildMockProductionPlan([PLAN_ACTOR], {
+      script: FIXTURES.scriptwriter as ScriptwriterOutput,
+      shotList: (FIXTURES.visual as VisualOutput).shotList,
+    }),
+  };
+  return {
+    ...base,
+    run: {
+      ...base.run,
+      steps: {
+        ...base.run.steps,
+        visual: {
+          status: 'done',
+          result: {
+            agentId: 'visual',
+            providerId: 'mock',
+            model: 'mock-sim-v1',
+            latencyMs: 10,
+            output: visualWithPlan,
+          },
+        },
+      },
+    },
+  };
+}
+
+test('attachKeyframeAssetsToEdl memasang gambar kunci per adegan sebagai gambar diam (bukan video AI)', () => {
+  const edl = importHistoryToEdl(makePlanHistoryEntry(), { knowledge: DEFAULT_KNOWLEDGE });
+  assert.ok(edl.productionPlan, 'EDL rencana produksi harus membawa productionPlan');
+  const shotNos = edl.productionPlan!.shots.map((s) => s.shotNo);
+  assert.ok(shotNos.length >= 3, `Rencana harus punya minimal 3 adegan, dapat ${shotNos.length}`);
+  const totalBefore = edl.totalDurationSec;
+
+  const { edl: attached, attachedShotNos, skippedShotNos } = attachKeyframeAssetsToEdl(edl, [
+    { shotNo: shotNos[0], assetId: 'asset_keyframe_1' },
+    { shotNo: shotNos[1], assetId: 'asset_keyframe_2', isMock: true },
+    { shotNo: 999, assetId: 'asset_keyframe_999' },
+    { shotNo: 0, assetId: 'asset_invalid' },
+    { shotNo: shotNos[0], assetId: '' },
+  ]);
+
+  assert.deepEqual(attachedShotNos, [shotNos[0], shotNos[1]].sort((a, b) => a - b));
+  assert.deepEqual(skippedShotNos, [999]);
+  assert.equal(attached.totalDurationSec, totalBefore);
+  assert.equal(EdlProjectSchema.safeParse(attached).success, true);
+
+  const clip1 = attached.clips.find((c) => c.productionShotNo === shotNos[0]);
+  const clip2 = attached.clips.find((c) => c.productionShotNo === shotNos[1]);
+  assert.equal(clip1?.track, 'image');
+  assert.equal(clip1?.sourceType, 'asset');
+  assert.equal(clip1?.assetId, 'asset_keyframe_1');
+  assert.ok(clip1?.assetSource?.includes('gambar diam'));
+  assert.ok(clip1?.assetSource?.includes('image-to-video belum ada'));
+  assert.ok(!clip1?.assetSource?.includes('[SIMULASI MOCK]'));
+  assert.equal(clip1?.motion?.preset, 'zoom_in');
+  assert.equal(clip2?.track, 'image');
+  assert.equal(clip2?.assetId, 'asset_keyframe_2');
+  assert.ok(clip2?.assetSource?.includes('[SIMULASI MOCK]'));
+
+  // Klip non-visual (dialog, subtitle, SFX, musik) tidak berubah.
+  const dialogue = attached.clips.find((c) => c.track === 'voice');
+  assert.ok(dialogue, 'EDL rencana harus punya klip dialog');
+  assert.equal(dialogue.assetId, undefined);
+
+  // Adegan tanpa gambar kunci tetap video tanpa assetId.
+  const untouched = attached.clips.find(
+    (c) => c.productionShotNo === shotNos[2] && (c.track === 'video' || c.track === 'image')
+  );
+  assert.ok(untouched, 'Adegan ketiga harus ada sebagai klip visual');
+  assert.equal(untouched.track, 'video');
+  assert.equal(untouched.assetId, undefined);
+});
+
+test('attachKeyframeAssetsToEdl tanpa klip adegan: tidak ada yang terpasang, semua dilewati', () => {
+  const edl = importHistoryToEdl(makeSampleHistoryEntry('youtube_shorts'), {
+    knowledge: DEFAULT_KNOWLEDGE,
+  });
+  const res = attachKeyframeAssetsToEdl(edl, [{ shotNo: 1, assetId: 'asset_x' }]);
+  assert.deepEqual(res.attachedShotNos, []);
+  assert.deepEqual(res.skippedShotNos, [1]);
+  assert.equal(res.edl.clips.length, edl.clips.length);
+  assert.equal(EdlProjectSchema.safeParse(res.edl).success, true);
 });

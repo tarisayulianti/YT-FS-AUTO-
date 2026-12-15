@@ -1,10 +1,15 @@
 import React from 'react';
-import { STORAGE_KEY } from '../../state/persistence';
+import {
+  buildRecoveryExportFromLocalStorage,
+  clearLocalData,
+} from '../../state/persistence';
 
 interface ErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
   confirmReset: boolean;
+  resetting: boolean;
+  resetFailures: string[];
 }
 
 export class ErrorBoundary extends React.Component<
@@ -17,6 +22,8 @@ export class ErrorBoundary extends React.Component<
       hasError: false,
       errorMessage: '',
       confirmReset: false,
+      resetting: false,
+      resetFailures: [],
     };
   }
 
@@ -37,12 +44,9 @@ export class ErrorBoundary extends React.Component<
   };
 
   private handleExportRaw = () => {
-    let raw = '{}';
-    try {
-      raw = window.localStorage.getItem(STORAGE_KEY) ?? '{}';
-    } catch {
-      raw = '{}';
-    }
+    // Format ekspor darurat yang sama dengan ekspor normal, sehingga file
+    // ini bisa diimpor kembali (dump mentah state ditolak impor sendiri).
+    const raw = buildRecoveryExportFromLocalStorage();
     const blob = new Blob([raw], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
@@ -52,11 +56,15 @@ export class ErrorBoundary extends React.Component<
     URL.revokeObjectURL(url);
   };
 
-  private handleConfirmReset = () => {
-    try {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // Abaikan jika browser memblokir localStorage
+  private handleConfirmReset = async () => {
+    // Reset tuntas: state utama, cadangan korup, timeline, riset cache,
+    // bukti lisensi musik, metadata aktor, dan aset IndexedDB (termasuk
+    // foto aktor) — bukan hanya satu kunci localStorage.
+    this.setState({ resetting: true, resetFailures: [] });
+    const result = await clearLocalData();
+    if (!result.ok) {
+      this.setState({ resetting: false, resetFailures: result.failures });
+      return;
     }
     window.location.reload();
   };
@@ -99,7 +107,7 @@ export class ErrorBoundary extends React.Component<
               onClick={this.handleExportRaw}
               className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
             >
-              Ekspor data mentah
+              Ekspor data pemulihan (bisa diimpor kembali)
             </button>
             {!this.state.confirmReset && (
               <button
@@ -115,15 +123,21 @@ export class ErrorBoundary extends React.Component<
           {this.state.confirmReset && (
             <div className="rounded-xl border border-rose-500/40 bg-rose-950/60 p-3.5 space-y-2.5 text-xs text-rose-100">
               <p>
-                Tindakan ini akan menghapus seluruh Profil Channel, Profil Gaya, Pengetahuan, dan Riwayat dari browser ini. Yakin ingin melanjutkan?
+                Tindakan ini akan menghapus seluruh Profil Channel, Profil Gaya, Pengetahuan, Riwayat, timeline, aktor beserta fotonya, dan aset tersimpan dari browser ini. Yakin ingin melanjutkan?
               </p>
+              {this.state.resetFailures.length > 0 && (
+                <p className="rounded-md border border-amber-500/40 bg-amber-950/50 px-2.5 py-2 text-amber-100">
+                  Reset belum tuntas: {this.state.resetFailures.join(' ')} Coba lagi atau hapus data situs lewat pengaturan browser.
+                </p>
+              )}
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={this.handleConfirmReset}
-                  className="rounded-md bg-rose-500 px-3 py-1.5 font-semibold text-white hover:bg-rose-400"
+                  disabled={this.state.resetting}
+                  onClick={() => void this.handleConfirmReset()}
+                  className="rounded-md bg-rose-500 px-3 py-1.5 font-semibold text-white hover:bg-rose-400 disabled:opacity-60"
                 >
-                  Ya, Hapus & Muat Ulang
+                  {this.state.resetting ? 'Menghapus…' : 'Ya, Hapus & Muat Ulang'}
                 </button>
                 <button
                   type="button"

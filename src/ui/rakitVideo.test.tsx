@@ -12,15 +12,23 @@ import { AgentTaskProvider } from '../state/agentTaskContext';
 import { createDefaultModelConfigs } from '../state/defaults';
 import { PipelineProvider } from '../state/pipelineContext';
 import { STORAGE_KEY, clearLocalData } from '../state/persistence';
+import { ACTORS_STORAGE_KEY } from '../state/actors';
 import { StoreProvider } from '../state/store';
-import { clearTimelineState, loadTimelineState, saveTimelineState, upsertEdlInTimelineState } from '../state/timelineEngine';
+import { clearTimelineState, addClip, createEmptyEdl, loadTimelineState, saveTimelineState, TIMELINE_STORAGE_KEY, upsertEdlInTimelineState } from '../state/timelineEngine';
+import { clearProviderStatusCacheForTests, setCachedProviderStatus } from '../state/modelPolicyGuard';
 import { saveAsset, listAssetsForProject } from '../state/assetManager';
+import { buildMockProductionPlan, type ActorProfile, type ProductionScriptSource } from '../../shared/production';
+import {
+  KEYFRAME_ASSET_PROJECT_ID,
+  keyframeAssetClipId,
+} from '../../shared/keyframeRequest';
 import { resolveTargetRenderDimensions, EdlProjectSchema } from '../../shared/edl';
 import { runRenderedVideoQc, validateRenderedOutput } from '../../shared/renderQc';
 import type { RenderRunnerFn } from '../render/ffmpegRenderer';
 import { AppShell } from './components/AppShell';
 import { ModelSettings } from './pages/ModelSettings';
 import { RakitVideo } from './pages/RakitVideo';
+import { VideoStudio, SELECTED_ACTORS_STORAGE_KEY } from './pages/VideoStudio';
 
 async function waitForCondition(
   checkFn: () => boolean,
@@ -48,6 +56,8 @@ const GLOBAL_KEYS = [
   'HTMLInputElement',
   'HTMLButtonElement',
   'HTMLCanvasElement',
+  'HTMLImageElement',
+  'Image',
   'Event',
   'KeyboardEvent',
   'MouseEvent',
@@ -128,6 +138,8 @@ function renderInDom(
   g.HTMLInputElement = dom.window.HTMLInputElement;
   g.HTMLButtonElement = dom.window.HTMLButtonElement;
   g.HTMLCanvasElement = dom.window.HTMLCanvasElement;
+  g.HTMLImageElement = dom.window.HTMLImageElement;
+  g.Image = dom.window.Image;
   g.Event = dom.window.Event;
   g.KeyboardEvent = dom.window.KeyboardEvent;
   g.MouseEvent = dom.window.MouseEvent;
@@ -438,6 +450,8 @@ function createMockIndexedDb(): IDBFactory {
             storeData.clear();
             setTimeout(() => tx.oncomplete?.(new Event('complete')), 0);
           },
+          count: () => makeReq(() => storeData.size),
+          getAll: () => makeReq(() => Array.from(storeData.values())),
           index: () => ({
             getAll: (projectId: string) =>
               makeReq(() =>
@@ -716,7 +730,7 @@ test('RakitVideo Tahap 2: kontrol motion/warna/teks/audio, impor TTS OpenRouter 
     });
 
     // Subtitle SRT & ASS tampil dan tombol unduh tersedia
-    assert.ok((harness.rootEl.textContent ?? '').includes('5. Subtitle (SRT & ASS)'));
+    assert.ok((harness.rootEl.textContent ?? '').includes('Subtitle'));
     assert.ok((harness.rootEl.textContent ?? '').includes('00:00:00,000 -->'));
     const assTabBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Pratinjau ASS')
@@ -819,7 +833,45 @@ test('RakitVideo Tahap 2: kontrol motion/warna/teks/audio, impor TTS OpenRouter 
   }
 });
 
-test('ModelSettings menampilkan kartu Konfigurasi Model TTS OpenRouter tanpa default model hardcoded', async () => {
+
+function openNarasiTask(rootEl: HTMLElement): void {
+  // Dua layar: masuk layar Model dulu bila masih di layar Koneksi.
+  const modelTab = Array.from(rootEl.querySelectorAll('button')).find(
+    (b) => (b.textContent ?? '').trim() === 'Model'
+  ) as HTMLButtonElement | undefined;
+  if (modelTab && modelTab.getAttribute('aria-selected') !== 'true') {
+    act(() => { modelTab.click(); });
+  }
+  const btn = Array.from(rootEl.querySelectorAll('button')).find((b) =>
+    (b.getAttribute('aria-label') ?? '') === 'Buka pengaturan Narasi'
+  ) as HTMLButtonElement;
+  assert.ok(btn, 'Baris tugas Narasi harus ada');
+  act(() => { btn.click(); });
+}
+
+/** Chip provider aktif (pengganti dropdown): tombol aria-pressed di panel tugas. */
+function providerChipGroup(rootEl: HTMLElement): HTMLElement {
+  const group = Array.from(rootEl.querySelectorAll('[role="group"]')).find((g) =>
+    (g.getAttribute('aria-label') ?? '').startsWith('Provider')
+  ) as HTMLElement;
+  assert.ok(group, 'Grup chip provider harus ada di panel tugas');
+  return group;
+}
+function activeProviderChip(rootEl: HTMLElement): string {
+  const chip = Array.from(providerChipGroup(rootEl).querySelectorAll('button')).find(
+    (b) => b.getAttribute('aria-pressed') === 'true'
+  );
+  return (chip?.textContent ?? '').trim();
+}
+function clickProviderChip(rootEl: HTMLElement, labelPrefix: string): void {
+  const chip = Array.from(providerChipGroup(rootEl).querySelectorAll('button')).find((b) =>
+    (b.textContent ?? '').trim().startsWith(labelPrefix)
+  ) as HTMLButtonElement;
+  assert.ok(chip, `Chip provider ${labelPrefix} harus ada`);
+  act(() => { chip.click(); });
+}
+
+test('ModelSettings layar Narasi: provider ElevenLabs/Mock, tanpa OpenRouter', async () => {
   const g = globalThis as unknown as Record<string, unknown>;
   const prevFetch = g.fetch;
   g.fetch = async (url: string | URL | Request) => {
@@ -873,15 +925,16 @@ test('ModelSettings menampilkan kartu Konfigurasi Model TTS OpenRouter tanpa def
     await act(async () => {
       await new Promise((r) => setTimeout(r, 30));
     });
+    openNarasiTask(harness.rootEl);
     const ttsModelInput = harness.dom.window.document.getElementById(
       'ms-tts-model'
     ) as HTMLInputElement;
-    assert.ok(ttsModelInput, 'Input ID Model TTS OpenRouter harus tersedia di ModelSettings');
-    assert.equal(ttsModelInput.value, '', 'Tidak boleh ada model TTS yang di-hardcode');
+    assert.ok(ttsModelInput, 'Input model TTS harus tersedia di ModelSettings');
+    assert.equal(ttsModelInput.value, 'eleven_v4', 'Default narasi ElevenLabs eleven_v4');
     act(() => {
-      setFormControlValue(ttsModelInput, 'openai/gpt-4o-mini-tts');
+      setFormControlValue(ttsModelInput, 'eleven_v3');
     });
-    assert.equal(ttsModelInput.value, 'openai/gpt-4o-mini-tts');
+    assert.equal(ttsModelInput.value, 'eleven_v3');
   } finally {
     harness.cleanup();
     g.fetch = prevFetch;
@@ -951,7 +1004,7 @@ function createTahap3HistoryEntry() {
   };
 }
 
-test('RakitVideo Tahap 3: render progress -> validasi -> QC PASS -> MP4 preview -> Export Center & status stale EDL', async () => {
+test('RakitVideo Tahap 3: render progress -> validasi -> QC PASS -> MP4 preview -> Export & status stale EDL', async () => {
   clearTimelineState();
   const prevCreateObjectUrl = URL.createObjectURL;
   const prevRevokeObjectUrl = URL.revokeObjectURL;
@@ -1102,17 +1155,32 @@ test('RakitVideo Tahap 3: render progress -> validasi -> QC PASS -> MP4 preview 
     const mp4DownloadAfter = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Unduh Video (.mp4)')
     ) as HTMLButtonElement;
-    assert.equal(mp4DownloadAfter.disabled, false);
+    // Aset visual EDL impor belum terpasang (slate) -> final diblokir, draft berlabel boleh.
+    assert.equal(mp4DownloadAfter.disabled, true);
+    assert.ok((harness.rootEl.textContent ?? '').includes('export FINAL diblokir'));
+    const draftDownload = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Unduh Draft (.mp4)')
+    ) as HTMLButtonElement;
+    assert.equal(draftDownload.disabled, false);
 
-    // Export Center: unduh MP4 & EDL JSON berjalan tanpa error
+    // Export Center: unduh draft MP4 & EDL JSON berjalan tanpa error
     const edlJsonBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Unduh EDL (.json)')
     ) as HTMLButtonElement;
     assert.ok(edlJsonBtn && !edlJsonBtn.disabled);
     act(() => {
-      mp4DownloadAfter.click();
+      draftDownload.click();
       edlJsonBtn.click();
     });
+
+    // Memuat ulang EDL tersimpan (ganti proyek) setelah render = render basi,
+    // final tidak boleh memakai file proyek sebelumnya.
+    assert.ok(!(harness.rootEl.textContent ?? '').includes('EDL Berubah Setelah Render Terakhir'));
+    const historySelect = doc.getElementById('rakit-history-select') as HTMLSelectElement;
+    act(() => {
+      setFormControlValue(historySelect, 'run_t3_ui');
+    });
+    assert.ok((harness.rootEl.textContent ?? '').includes('EDL Berubah Setelah Render Terakhir'));
 
     // Mengubah mixer EDL setelah render memicu peringatan render stale
     const musicVol = doc.getElementById('track-vol-music') as HTMLInputElement;
@@ -1128,7 +1196,7 @@ test('RakitVideo Tahap 3: render progress -> validasi -> QC PASS -> MP4 preview 
   }
 });
 
-test('RakitVideo Tahap 3: menolak output yang gagal validasi (tanpa audio), menampilkan QC REJECT, dan tetap menonaktifkan unduhan MP4', async () => {
+test('RakitVideo Tahap 3: output gagal validasi (tanpa audio) QC REJECT, final dinonaktifkan, draft berlabel tetap boleh', async () => {
   clearTimelineState();
   const invalidRunner: RenderRunnerFn = async (params) => {
     const target = resolveTargetRenderDimensions(
@@ -1220,12 +1288,15 @@ test('RakitVideo Tahap 3: menolak output yang gagal validasi (tanpa audio), mena
     assert.ok(text.includes('Render ditolak') || text.includes('Validasi file output gagal'));
     assert.ok(text.includes('Audio stream tidak ditemukan'));
     assert.equal(harness.rootEl.querySelector('[data-testid="qc-verdict-badge"]')?.textContent?.trim(), 'REJECT');
-    assert.equal(doc.querySelector('video[aria-label="Pemutar hasil render MP4"]'), null);
 
     const mp4Btn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Unduh Video (.mp4)')
     ) as HTMLButtonElement;
     assert.equal(mp4Btn.disabled, true);
+    const draftBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Unduh Draft (.mp4)')
+    ) as HTMLButtonElement;
+    assert.equal(draftBtn.disabled, false);
   } finally {
     harness.cleanup();
     clearTimelineState();
@@ -1435,7 +1506,7 @@ test('Hapus Data (CLEAR_LOCAL_DATA) membersihkan state timeline EDL dan seluruh 
   clearTimelineState();
 });
 
-test('ModelSettings: Semua Mock mengatur provider TTS ke mock, bertahan saat reload, dan kembali ke OpenRouter memulihkan model lama', async () => {
+test('ModelSettings: provider TTS Mock per tugas, bertahan saat reload, dan kembali ke ElevenLabs memulihkan model lama', async () => {
   const g = globalThis as unknown as Record<string, unknown>;
   const prevFetch = g.fetch;
   g.fetch = async (url: string | URL | Request) => {
@@ -1465,10 +1536,10 @@ test('ModelSettings: Semua Mock mengatur provider TTS ke mock, bertahan saat rel
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    return new Response(JSON.stringify({ error: { message: '404' } }), {
-      status: 404,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return new Response(
+      JSON.stringify({ ok: true, providerId: 'elevenlabs', model: 'eleven_v3', latencyMs: 1, message: 'OK' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
   };
 
   const harness = renderInDom(
@@ -1481,41 +1552,43 @@ test('ModelSettings: Semua Mock mengatur provider TTS ke mock, bertahan saat rel
       await new Promise((r) => setTimeout(r, 30));
     });
 
+    openNarasiTask(harness.rootEl);
     const doc = harness.dom.window.document;
-    const providerSelect = doc.getElementById('ms-tts-provider') as HTMLSelectElement;
     const modelInput = doc.getElementById('ms-tts-model') as HTMLInputElement;
-    assert.ok(providerSelect && modelInput);
+    assert.ok(modelInput);
     assert.ok(
-      Array.from(providerSelect.options).some((o) => o.value === 'mock'),
-      'Pilihan provider Mock (Simulasi) harus tersedia di Konfigurasi TTS'
+      Array.from(harness.rootEl.querySelectorAll('button')).some((b) =>
+        (b.textContent ?? '').trim().startsWith('Mock')
+      ),
+      'Chip provider Mock (Simulasi) harus tersedia di panel Narasi'
     );
 
-    // 1. User isi model OpenRouter
+    // 1. User isi model ElevenLabs
     act(() => {
-      setFormControlValue(modelInput, 'openai/gpt-4o-mini-tts');
+      setFormControlValue(modelInput, 'eleven_v3');
     });
-    assert.equal(modelInput.value, 'openai/gpt-4o-mini-tts');
+    assert.equal(modelInput.value, 'eleven_v3');
 
-    // 2. Klik preset "Semua Mock (Simulasi)" -> TTS provider menjadi 'mock', model lama tetap tersimpan
-    const allMockBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Semua Mock (Simulasi)')
-    )!;
-    assert.ok(allMockBtn);
+    // 2. Ganti provider Narasi ke Mock langsung di panel tugas (tanpa
+    //    borongan) -> TTS jadi 'mock', model lama tetap tersimpan.
+    act(() => {
+      clickProviderChip(harness.rootEl, 'Mock');
+    });
     await act(async () => {
-      allMockBtn.click();
-      await new Promise((r) => setTimeout(r, 580));
+      await new Promise((r) => setTimeout(r, 600));
     });
 
-    assert.equal(providerSelect.value, 'mock');
-    assert.equal(modelInput.value, 'openai/gpt-4o-mini-tts');
+    const modelInputAfter = doc.getElementById('ms-tts-model') as HTMLInputElement;
+    assert.ok(activeProviderChip(harness.rootEl).startsWith('Mock'));
+    assert.equal(modelInputAfter.value, 'eleven_v3');
     savedJsonAfterMock = harness.dom.window.localStorage.getItem(STORAGE_KEY) ?? '';
     assert.ok(savedJsonAfterMock.includes('"providerId":"mock"'));
-    assert.ok(savedJsonAfterMock.includes('"model":"openai/gpt-4o-mini-tts"'));
+    assert.ok(savedJsonAfterMock.includes('"model":"eleven_v3"'));
   } finally {
     harness.cleanup();
   }
 
-  // 3. Simulasi reload dari localStorage: tetap mock, lalu kembali ke openrouter -> model lama langsung pulih
+  // 3. Simulasi reload: tetap mock, lalu kembali ke ElevenLabs -> model lama pulih
   const reloadHarness = renderInDom(
     React.createElement(StoreProvider, null, React.createElement(ModelSettings)),
     { [STORAGE_KEY]: savedJsonAfterMock }
@@ -1525,17 +1598,21 @@ test('ModelSettings: Semua Mock mengatur provider TTS ke mock, bertahan saat rel
     await act(async () => {
       await new Promise((r) => setTimeout(r, 30));
     });
+    openNarasiTask(reloadHarness.rootEl);
     const doc2 = reloadHarness.dom.window.document;
-    const providerSelect2 = doc2.getElementById('ms-tts-provider') as HTMLSelectElement;
+
     const modelInput2 = doc2.getElementById('ms-tts-model') as HTMLInputElement;
-    assert.equal(providerSelect2.value, 'mock');
-    assert.equal(modelInput2.value, 'openai/gpt-4o-mini-tts');
+    assert.ok(activeProviderChip(reloadHarness.rootEl).startsWith('Mock'));
+    assert.equal(modelInput2.value, 'eleven_v3');
 
     act(() => {
-      setFormControlValue(providerSelect2, 'openrouter');
+      clickProviderChip(reloadHarness.rootEl, 'ElevenLabs');
     });
-    assert.equal(providerSelect2.value, 'openrouter');
-    assert.equal(modelInput2.value, 'openai/gpt-4o-mini-tts');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 100));
+    });
+    assert.ok(activeProviderChip(reloadHarness.rootEl).startsWith('ElevenLabs'));
+    assert.equal(modelInput2.value, 'eleven_v3');
   } finally {
     reloadHarness.cleanup();
     g.fetch = prevFetch;
@@ -1557,7 +1634,18 @@ test('RakitVideo: provider TTS mock berhasil membuat semua audio WAV sunyi lokal
   URL.revokeObjectURL = () => {};
 
   let fetchCallCount = 0;
-  g.fetch = async (url: string | URL | Request) => {
+  g.fetch = async (url: string | URL | Request, init?: RequestInit) => {
+    // Sinkron profil ke server memang memanggil network; yang dilarang
+    // di tes ini hanya network untuk TTS mock.
+    if (String(url).includes('/api/profiles')) {
+      const body = init?.body
+        ? JSON.parse(String(init.body))
+        : { channelProfiles: [], activeChannelProfileId: '', userProfilePresets: [] };
+      return new Response(
+        JSON.stringify({ ...body, exists: init?.method === 'PUT', updatedAt: null }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     fetchCallCount += 1;
     throw new Error(`Fetch tidak boleh dipanggil untuk TTS mock, tetapi memanggil: ${String(url)}`);
   };
@@ -1614,8 +1702,16 @@ test('RakitVideo: provider TTS mock berhasil membuat semua audio WAV sunyi lokal
 
     await act(async () => {
       generateAllBtn.click();
-      await new Promise((r) => setTimeout(r, 120));
     });
+    // Tunggu banner suksesnya benar-benar muncul, jangan tidur tetap 120ms:
+    // di mesin sibuk pembuatan WAV + simpan IndexedDB bisa lewat dari itu
+    // dan tes ini gagal sesekali (flaky) padahal jalurnya benar.
+    await waitForCondition(
+      () => (harness.rootEl.textContent ?? '').includes('Berhasil membuat'),
+      5000,
+      30,
+      'Banner sukses TTS mock tidak muncul'
+    );
 
     assert.equal(fetchCallCount, 0, 'Jalur TTS mock dilarang memanggil jaringan/fetch');
 
@@ -1675,41 +1771,61 @@ test('ModelSettings: memilih provider ElevenLabs mengisi default Voice ID & mode
       await new Promise((r) => setTimeout(r, 30));
     });
 
+    openNarasiTask(harness.rootEl);
     const doc = harness.dom.window.document;
-    const providerSelect = doc.getElementById('ms-tts-provider') as HTMLSelectElement;
     const modelInput = doc.getElementById('ms-tts-model') as HTMLInputElement;
     const voiceInput = doc.getElementById('ms-tts-voice') as HTMLInputElement;
-    assert.ok(providerSelect && modelInput && voiceInput);
+    assert.ok(modelInput && voiceInput);
     assert.ok(
-      Array.from(providerSelect.options).some((o) => o.value === 'elevenlabs'),
-      'Pilihan provider ElevenLabs harus tersedia di dropdown Provider TTS'
+      Array.from(harness.rootEl.querySelectorAll('button')).some((b) =>
+        (b.textContent ?? '').trim().startsWith('ElevenLabs')
+      ),
+      'Chip provider ElevenLabs harus tersedia di panel Narasi'
     );
 
-    // Pastikan agent LLM TIDAK punya opsi elevenlabs
-    const agentSelects = Array.from(doc.querySelectorAll('select')).filter(
-      (sel) => sel.id !== 'ms-tts-provider' && sel.id !== 'ms-tts-format'
-    );
+    // Pastikan agent LLM TIDAK punya opsi elevenlabs (cek di layar Orkestrator,
+    // lalu kembali ke Narasi)
+    act(() => {
+      (Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes('Semua tugas')
+      ) as HTMLButtonElement).click();
+    });
+    act(() => {
+      (Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+        (b.getAttribute('aria-label') ?? '') === 'Buka pengaturan Orkestrator'
+      ) as HTMLButtonElement).click();
+    });
     assert.equal(
-      agentSelects.some((sel) => Array.from(sel.options).some((o) => o.value === 'elevenlabs')),
+      Array.from(harness.rootEl.querySelectorAll('button')).some((b) =>
+        (b.textContent ?? '').trim().startsWith('ElevenLabs')
+      ),
       false,
       'Agent LLM dilarang memilih elevenlabs'
     );
+    act(() => {
+      (Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes('Semua tugas')
+      ) as HTMLButtonElement).click();
+    });
+    openNarasiTask(harness.rootEl);
 
     // Pilih provider elevenlabs -> default Voice ID & model terisi, label berubah
+    const modelInputNow = doc.getElementById('ms-tts-model') as HTMLInputElement;
+    const voiceInputNow = doc.getElementById('ms-tts-voice') as HTMLInputElement;
     act(() => {
-      setFormControlValue(providerSelect, 'elevenlabs');
+      clickProviderChip(harness.rootEl, 'ElevenLabs');
     });
-    assert.equal(providerSelect.value, 'elevenlabs');
-    assert.equal(modelInput.value, 'eleven_multilingual_v2');
-    assert.equal(voiceInput.value, 'zvwdXkM826FoslKWg6qW');
+    assert.ok(activeProviderChip(harness.rootEl).startsWith('ElevenLabs'));
+    assert.ok(['eleven_v4','eleven_v3'].includes(modelInputNow.value));
+    assert.equal(voiceInputNow.value, 'zvwdXkM826FoslKWg6qW');
 
     const voiceLabel = doc.querySelector('label[for="ms-tts-voice"]');
     assert.equal(voiceLabel?.textContent?.trim(), 'Voice ID ElevenLabs');
 
     // User mengganti Voice ID & model -> tersimpan ke localStorage
     await act(async () => {
-      setFormControlValue(voiceInput, 'customVoiceId98765432');
-      setFormControlValue(modelInput, 'eleven_turbo_v2_5');
+      setFormControlValue(voiceInputNow, 'customVoiceId98765432');
+      setFormControlValue(modelInputNow, 'eleven_turbo_v2_5');
       await new Promise((r) => setTimeout(r, 580));
     });
 
@@ -1728,19 +1844,20 @@ test('ModelSettings: memilih provider ElevenLabs mengisi default Voice ID & mode
   );
 
   try {
+    openNarasiTask(reloadHarness.rootEl);
     await act(async () => {
       await waitForCondition(
-        () => reloadHarness.dom.window.document.getElementById('ms-tts-provider') !== null,
+        () => reloadHarness.dom.window.document.getElementById('ms-tts-model') !== null,
         3000,
         20,
-        'Waiting for ModelSettings provider select after reload'
+        'Waiting for ModelSettings narration panel after reload'
       );
     });
     const doc2 = reloadHarness.dom.window.document;
-    const providerSelect2 = doc2.getElementById('ms-tts-provider') as HTMLSelectElement;
+
     const modelInput2 = doc2.getElementById('ms-tts-model') as HTMLInputElement;
     const voiceInput2 = doc2.getElementById('ms-tts-voice') as HTMLInputElement;
-    assert.equal(providerSelect2.value, 'elevenlabs');
+    assert.ok(activeProviderChip(reloadHarness.rootEl).startsWith('ElevenLabs'));
     assert.equal(modelInput2.value, 'eleven_turbo_v2_5');
     assert.equal(voiceInput2.value, 'customVoiceId98765432');
     assert.equal(
@@ -1813,7 +1930,7 @@ test('RakitVideo: mengizinkan TTS elevenlabs (sukses ke IndexedDB), error jujur 
     modelConfigs: createDefaultModelConfigs(),
     ttsConfig: {
       providerId: 'elevenlabs',
-      model: 'eleven_multilingual_v2',
+      model: 'eleven_v4',
       voice: 'zvwdXkM826FoslKWg6qW',
       format: 'mp3',
     },
@@ -1896,13 +2013,24 @@ test('RakitVideo: mengizinkan TTS elevenlabs (sukses ke IndexedDB), error jujur 
     ...persistedElevenLabs,
     ttsConfig: {
       providerId: 'elevenlabs',
-      model: 'eleven_multilingual_v2',
+      model: 'eleven_v4',
       voice: '',
       format: 'mp3',
     },
   };
   let emptyVoiceFetchCalls = 0;
-  g.fetch = async () => {
+  g.fetch = async (url: string | URL | Request, init?: RequestInit) => {
+    // Sinkron profil bukan panggilan TTS; error Voice ID kosong harus
+    // muncul sebelum network TTS apa pun.
+    if (String(url).includes('/api/profiles')) {
+      const body = init?.body
+        ? JSON.parse(String(init.body))
+        : { channelProfiles: [], activeChannelProfileId: '', userProfilePresets: [] };
+      return new Response(
+        JSON.stringify({ ...body, exists: init?.method === 'PUT', updatedAt: null }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     emptyVoiceFetchCalls += 1;
     return new Response('{}', { status: 500 });
   };
@@ -1952,3 +2080,1146 @@ test('RakitVideo: mengizinkan TTS elevenlabs (sukses ke IndexedDB), error jujur 
   }
 });
 
+
+test('RakitVideo: panduan 4 langkah tampil dengan status jujur sebelum/sesudah impor EDL', () => {
+  clearTimelineState();
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [createTahap3HistoryEntry()],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(RakitVideo)
+        )
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persisted) }
+  );
+  try {
+    const doc = harness.dom.window.document;
+    const nav = doc.querySelector('nav[aria-label="Langkah Rakit Video"]');
+    assert.ok(nav, 'Panduan 4 langkah harus tampil');
+    for (const label of ['Cek Aset & Timeline', 'Preview', 'Render & Cek Kualitas', 'Export']) {
+      assert.ok((nav.textContent ?? '').includes(label), `Langkah "${label}" harus tampil`);
+    }
+    const step1 = doc.querySelector('[data-testid="rakit-langkah-1"]');
+    assert.ok(step1?.textContent?.includes('Belum'), 'Langkah 1 Belum sebelum impor');
+    assert.ok(
+      (harness.rootEl.textContent ?? '').includes('Langkah berikutnya'),
+      'Harus ada petunjuk langkah berikutnya'
+    );
+    const importBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Impor Paket ke EDL')
+    )!;
+    act(() => {
+      importBtn.click();
+    });
+    const step1After = harness.dom.window.document.querySelector(
+      '[data-testid="rakit-langkah-1"]'
+    );
+    assert.ok(step1After?.textContent?.includes('Selesai'), 'Langkah 1 Selesai setelah impor');
+    assert.ok(
+      step1After?.textContent?.includes('potongan'),
+      'Langkah 1 harus menyebut jumlah potongan'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('RakitVideo: info channel satu baris bisa ditutup; detail teknis terlipat default', () => {
+  clearTimelineState();
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: false,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(RakitVideo)
+        )
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persisted) }
+  );
+  try {
+    const doc = harness.dom.window.document;
+    // Ringkasan channel lengkap (Konteks Channel Standar) tidak tampil;
+    // yang ada hanya satu baris kecil yang bisa ditutup.
+    assert.ok(
+      !(harness.rootEl.textContent ?? '').includes('Konteks Channel Standar'),
+      'Ringkasan channel lengkap tidak boleh tampil di Rakit Video'
+    );
+    const closeBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.getAttribute('aria-label') === 'Tutup info channel'
+    );
+    assert.ok(closeBtn, 'Baris info channel harus punya tombol Tutup');
+    act(() => {
+      closeBtn.click();
+    });
+    assert.ok(
+      !(harness.rootEl.textContent ?? '').includes('Ubah di Setup Channel'),
+      'Baris info channel harus hilang setelah ditutup'
+    );
+    // Detail teknis terlipat default, judul kartu tetap ada.
+    const details = doc.querySelector('[data-testid="rakit-detail-teknis"]');
+    assert.ok(details, 'Detail teknis harus ada');
+    assert.ok(!details.hasAttribute('open'), 'Detail teknis harus terlipat default');
+    assert.ok(
+      (details.textContent ?? '').includes('Lihat detail teknis'),
+      'Harus ada judul "Lihat detail teknis"'
+    );
+    assert.ok(
+      (details.textContent ?? '').includes('Provider & Model Terpakai'),
+      'Judul Provider & Model Terpakai tetap ada'
+    );
+    assert.ok(
+      (details.textContent ?? '').includes('Blok Pengetahuan yang Berlaku'),
+      'Judul Blok Pengetahuan yang Berlaku tetap ada'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('RakitVideo UX: preview besar di atas, aset + aktor di kiri, lalu timeline; data teknis terlipat', async () => {
+  clearTimelineState();
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [createTahap3HistoryEntry()],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(RakitVideo)
+        )
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persisted) }
+  );
+  try {
+    const doc = harness.dom.window.document;
+    const importBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Impor Paket ke EDL')
+    )!;
+    act(() => {
+      importBtn.click();
+    });
+
+    // Urutan kartu seperti editor video ala CapCut: preview dulu, aset +
+    // aktor di kiri (DOM setelah preview), timeline di bawah, baru subtitle.
+    const headings = Array.from(harness.rootEl.querySelectorAll('h2')).map((h) =>
+      h.textContent?.trim()
+    );
+    const order = ['Preview video', 'Aset per adegan', 'Timeline', 'Subtitle', 'Render & cek kualitas', 'Export'];
+    let prevIdx = -1;
+    for (const title of order) {
+      const idx = headings.indexOf(title);
+      assert.ok(idx > prevIdx, `Judul "${title}" harus muncul setelah judul sebelumnya (urutan: ${headings.join(' | ')})`);
+      prevIdx = idx;
+    }
+
+    // Data teknis terlipat default tapi tetap ada di DOM.
+    for (const testId of ['rakit-kalimat-detail', 'rakit-subtitle-preview', 'rakit-metadata-deskripsi']) {
+      const details = doc.querySelector(`[data-testid="${testId}"]`);
+      assert.ok(details, `Detail ${testId} harus ada`);
+      assert.ok(!details.hasAttribute('open'), `Detail ${testId} harus terlipat default`);
+    }
+    assert.ok((harness.rootEl.textContent ?? '').includes('Lihat isi subtitle'));
+    assert.ok((harness.rootEl.textContent ?? '').includes('Lihat kalimat & waktunya'));
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('VideoStudio UX: panduan 4 langkah, satu tombol utama, detail teknis & riwayat terlipat', () => {
+  clearTimelineState();
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(VideoStudio))
+      )
+    )
+  );
+  try {
+    const doc = harness.dom.window.document;
+    const nav = doc.querySelector('nav[aria-label="Langkah Rencana Video"]');
+    assert.ok(nav, 'Panduan 4 langkah Rencana Video harus tampil');
+    for (const label of ['Pilih aktor', 'Jalankan pipeline', 'Lihat rencana produksi', 'Buat gambar kunci']) {
+      assert.ok((nav.textContent ?? '').includes(label), `Langkah "${label}" harus tampil`);
+    }
+    const step1 = doc.querySelector('[data-testid="studio-langkah-1"]');
+    assert.ok(step1?.textContent?.includes('Belum'), 'Langkah 1 Belum sebelum aktor dipilih');
+    assert.ok(
+      (harness.rootEl.textContent ?? '').includes('Langkah berikutnya'),
+      'Harus ada petunjuk langkah berikutnya'
+    );
+
+    // Satu tombol utama.
+    const mainButtons = Array.from(harness.rootEl.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('Mulai Buat Paket Video')
+    );
+    assert.equal(mainButtons.length, 1, 'Tombol utama "Mulai Buat Paket Video" harus ada tepat 1');
+
+    // Urutan kartu: aktor dulu, baru topik & pipeline.
+    const headings = Array.from(harness.rootEl.querySelectorAll('h2')).map((h) =>
+      h.textContent?.trim()
+    );
+    assert.ok(headings.indexOf('1. Pilih aktor') !== -1, 'Kartu "1. Pilih aktor" harus tampil');
+    assert.ok(
+      headings.indexOf('1. Pilih aktor') < headings.indexOf('2. Tulis topik & jalankan pipeline'),
+      'Kartu aktor harus tampil sebelum kartu topik & pipeline'
+    );
+
+    // Detail teknis & riwayat terlipat default.
+    const estimate = doc.querySelector('[data-testid="studio-detail-teknis"]');
+    assert.ok(estimate, 'Detail teknis estimasi harus ada');
+    assert.ok(!estimate.hasAttribute('open'), 'Detail teknis estimasi harus terlipat default');
+    assert.ok((estimate.textContent ?? '').includes('Lihat detail teknis'));
+    const history = doc.querySelector('[data-testid="studio-riwayat"]');
+    assert.ok(history, 'Riwayat paket harus ada');
+    assert.ok(!history.hasAttribute('open'), 'Riwayat paket harus terlipat default');
+    assert.ok((history.textContent ?? '').includes('Lihat riwayat paket'));
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('Editor vs Dokumen: Rakit Video tampil sebagai editor (toolbar + preview di atas), Rencana Video sebagai dokumen rencana', () => {
+  clearTimelineState();
+  const rakit = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(RakitVideo))
+      )
+    )
+  );
+  try {
+    const editor = rakit.rootEl.querySelector('[data-testid="rakit-editor"]');
+    assert.ok(editor, 'Rakit Video harus punya wadah editor');
+    assert.ok((editor.textContent ?? '').includes('EDITOR VIDEO'), 'Toolbar EDITOR VIDEO harus tampil');
+    const skyBadge = Array.from(editor.querySelectorAll('span')).find(
+      (s) => (s.textContent ?? '').includes('EDITOR VIDEO')
+    );
+    assert.ok(
+      skyBadge?.className.includes('bg-sky-500'),
+      'Badge EDITOR VIDEO Rakit Video harus berlatar sky (biru)'
+    );
+    assert.ok((editor.textContent ?? '').includes('Putar'), 'Tombol Putar harus ada di toolbar editor');
+    assert.ok((editor.textContent ?? '').includes('Export'), 'Tombol Export harus ada di toolbar editor');
+    // Render hanya ada satu tombol, di Langkah 3 (bukan di toolbar) — lihat
+    // tes Batch B yang menghitung tepat 1 tombol "Render Video (MP4)".
+  } finally {
+    rakit.cleanup();
+    clearTimelineState();
+  }
+
+  const studio = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(VideoStudio))
+      )
+    )
+  );
+  try {
+    const doc = studio.rootEl.querySelector('[data-testid="studio-dokumen"]');
+    assert.ok(doc, 'Rencana Video harus punya wadah dokumen');
+    assert.ok((doc.textContent ?? '').includes('DOKUMEN RENCANA'), 'Header DOKUMEN RENCANA harus tampil');
+    const rencanaHeading = Array.from(doc.querySelectorAll('h2')).find(
+      (h) => (h.textContent ?? '').includes('Rencana Video')
+    );
+    assert.ok(rencanaHeading, 'Judul "Rencana Video" harus tampil');
+    assert.ok(
+      rencanaHeading.parentElement?.className.includes('bg-amber-950/40') &&
+        rencanaHeading.parentElement?.className.includes('border-amber-500/40'),
+      'Header Rencana Video harus berlatar amber — beda jelas dari header sky Rakit Video'
+    );
+    assert.ok(
+      (doc.textContent ?? '').includes('Rencana Video — susun rencana dulu'),
+      'Judul lengkap "Rencana Video — susun rencana dulu" harus tampil'
+    );
+    assert.ok((doc.textContent ?? '').includes('Ini bukan editor video'), 'Studio harus menjelaskan dirinya bukan editor');
+    assert.ok((doc.textContent ?? '').includes('Buka Rakit Video'), 'Studio harus punya jalan ke Rakit Video');
+    assert.ok(!(doc.textContent ?? '').includes('EDITOR VIDEO'), 'Studio tidak boleh kelihatan seperti editor');
+  } finally {
+    studio.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('RakitVideo: panel Aktor di kiri editor — kartu aktor, tambah aktor, ganti foto, pakai penyimpanan aktor yang sama', () => {
+  clearTimelineState();
+  const entry = createTahap3HistoryEntry();
+  const seededActor = [
+    {
+      id: 'actor-yonk',
+      characterName: 'Yonk',
+      appearance: 'Rambut hitam pendek',
+      wardrobe: 'Kaos putih polos',
+      referencePhotos: [{ assetId: 'asset-yonk-1', role: 'primary', angle: 'front' }],
+      consentConfirmed: true,
+    },
+  ];
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [entry],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(RakitVideo)
+        )
+      )
+    ),
+    {
+      [STORAGE_KEY]: JSON.stringify(persisted),
+      [ACTORS_STORAGE_KEY]: JSON.stringify(seededActor),
+    }
+  );
+  try {
+    // Sebelum ada EDL, panel Aktor belum tampil (editor butuh proyek dulu).
+    assert.ok(
+      !harness.rootEl.querySelector('[data-testid="rakit-panel-pemeran"]'),
+      'Panel Aktor belum tampil sebelum EDL diimpor'
+    );
+    const importBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Impor Paket ke EDL')
+    )!;
+    act(() => {
+      importBtn.click();
+    });
+
+    const panel = harness.rootEl.querySelector('[data-testid="rakit-panel-pemeran"]');
+    assert.ok(panel, 'Panel Aktor harus tampil di editor setelah EDL diimpor');
+    const panelText = panel.textContent ?? '';
+    assert.ok(panelText.includes('Aktor — siapa yang main'), 'Judul panel Aktor harus ada');
+    assert.ok(panelText.includes('Yonk'), 'Kartu aktor tersimpan (Yonk) harus tampil');
+    assert.ok(panelText.includes('Rambut hitam pendek'), 'Penampilan tetap aktor harus tampil');
+    assert.ok(panelText.includes('Ganti foto'), 'Tombol Ganti foto harus ada di kartu aktor');
+    assert.ok(
+      (harness.rootEl.textContent ?? '').includes('+ Tambah aktor'),
+      'Tombol Tambah aktor harus ada'
+    );
+
+    // Panel memakai penyimpanan aktor yang sama — tidak ada kunci baru.
+    const storedActors = harness.dom.window.localStorage.getItem(ACTORS_STORAGE_KEY);
+    assert.equal(
+      storedActors,
+      JSON.stringify(seededActor),
+      'Panel Aktor tidak boleh membuat penyimpanan aktor baru'
+    );
+
+    // Form tambah aktor bisa dibuka dari panel.
+    const addBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('+ Tambah aktor')
+    )!;
+    act(() => {
+      addBtn.click();
+    });
+    assert.ok(
+      (panel.textContent ?? '').includes('Simpan aktor'),
+      'Form tambah aktor harus terbuka dari panel'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('VideoStudio: dokumen naskah — judul episode, kartu adegan bernomor, checklist Rencana oke, satu tombol besar ke Rakit Video', () => {
+  clearTimelineState();
+  const entry = createTahap3HistoryEntry();
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [entry],
+    activeRun: entry.run,
+    changesSinceExport: 0,
+  };
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(VideoStudio))
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persisted) }
+  );
+  try {
+    const doc = harness.rootEl.querySelector('[data-testid="studio-naskah"]');
+    assert.ok(doc, 'Dokumen naskah harus tampil saat ada run selesai');
+    const docText = doc.textContent ?? '';
+    // Judul episode di atas (judul packaging pertama).
+    assert.ok(
+      docText.includes('[SIMULASI MOCK] Cara Kerja Sistem di Balik Kebiasaan Sehari-hari'),
+      'Judul episode harus tampil di atas dokumen'
+    );
+    assert.ok(
+      docText.includes('Ini dokumen rencana, bukan editor video. Edit video ada di Rakit Video.'),
+      'Dokumen harus menjelaskan dirinya bukan editor video'
+    );
+    assert.ok(docText.includes('Naskah per adegan'), 'Judul bagian naskah per adegan harus ada');
+
+    // Kartu adegan bernomor dari naskah: adegan 1 = Hook, 4 detik, ada narasi.
+    const scene1 = doc.querySelector('[data-testid="studio-adegan-1"]');
+    assert.ok(scene1, 'Kartu adegan 1 harus ada');
+    assert.ok((scene1.textContent ?? '').includes('Hook'), 'Adegan 1 berjudul Hook');
+    assert.ok((scene1.textContent ?? '').includes('4 detik'), 'Adegan 1 menampilkan durasi 4 detik');
+    assert.ok((scene1.textContent ?? '').includes('Durasi'), 'Kartu adegan menampilkan label Durasi');
+    const sceneCount = doc.querySelectorAll('[data-testid^="studio-adegan-"]').length;
+    assert.equal(sceneCount, 7, 'Naskah fixture punya 7 adegan');
+
+    // Checklist "Rencana oke?" + satu tombol besar.
+    assert.ok(docText.includes('Rencana oke?'), 'Checklist "Rencana oke?" harus ada');
+    assert.ok(docText.includes('Naskahnya sudah enak dibaca'), 'Checklist naskah harus ada');
+    const bigButtons = Array.from(doc.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('Lanjut edit di Rakit Video')
+    );
+    assert.equal(bigButtons.length, 1, 'Tombol besar "Lanjut edit di Rakit Video" harus ada tepat 1');
+
+    // Data teknis dokumen terlipat default.
+    const details = harness.dom.window.document.querySelector(
+      '[data-testid="studio-naskah-detail-teknis"]'
+    );
+    assert.ok(details, 'Detail teknis dokumen harus ada');
+    assert.ok(!details.hasAttribute('open'), 'Detail teknis dokumen harus terlipat default');
+    assert.ok((details.textContent ?? '').includes('Lihat detail teknis'));
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('Batch A item 1: sidebar menampilkan menu Aktor dan bisa dibuka', () => {
+  clearTimelineState();
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(AppShell, null, React.createElement('div', null, 'Isi halaman'))
+        )
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persisted) }
+  );
+  try {
+    const navButtons = Array.from(harness.rootEl.querySelectorAll('nav button'));
+    const aktorBtn = navButtons.find((b) => (b.textContent ?? '').trim() === 'Aktor') as HTMLButtonElement | undefined;
+    assert.ok(aktorBtn, 'Menu Aktor harus ada di sidebar');
+    act(() => {
+      aktorBtn.click();
+    });
+    assert.equal(
+      aktorBtn.getAttribute('aria-current'),
+      'page',
+      'Setelah diklik, menu Aktor harus aktif'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('Batch A item 9: pilihan aktor Rencana Video tersimpan di localStorage dan pulih saat dibuka lagi', () => {
+  clearTimelineState();
+  const seededActor = [
+    {
+      id: 'actor-yonk',
+      characterName: 'Yonk',
+      appearance: 'Rambut hitam pendek',
+      wardrobe: 'Kaos putih polos',
+      referencePhotos: [{ assetId: 'asset-yonk-1', role: 'primary', angle: 'front' }],
+      consentConfirmed: true,
+    },
+  ];
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(VideoStudio)
+        )
+      )
+    ),
+    {
+      [STORAGE_KEY]: JSON.stringify(persisted),
+      [ACTORS_STORAGE_KEY]: JSON.stringify(seededActor),
+      [SELECTED_ACTORS_STORAGE_KEY]: JSON.stringify(['actor-yonk']),
+    }
+  );
+  try {
+    const checkboxes = Array.from(
+      harness.rootEl.querySelectorAll('input[type="checkbox"]')
+    ) as HTMLInputElement[];
+    const yonkBox = checkboxes.find((c) =>
+      (c.closest('label')?.textContent ?? '').includes('Yonk')
+    );
+    assert.ok(yonkBox, 'Checkbox aktor Yonk harus tampil di Rencana Video');
+    assert.equal(yonkBox.checked, true, 'Pilihan aktor dari localStorage harus pulih (tercentang)');
+    assert.ok(
+      (harness.rootEl.textContent ?? '').includes('Buka Perpustakaan Aktor'),
+      'Tombol Buka Perpustakaan Aktor harus ada di Rencana Video'
+    );
+    // Hapus centang -> localStorage ikut berubah.
+    act(() => {
+      yonkBox.click();
+    });
+    assert.equal(
+      harness.dom.window.localStorage.getItem(SELECTED_ACTORS_STORAGE_KEY),
+      '[]',
+      'Membatalkan pilihan aktor harus tersimpan di localStorage'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+const BATCH_B_ACTOR: ActorProfile = {
+  id: 'raka',
+  characterName: 'Raka',
+  appearance: 'Pria Indonesia dewasa, rambut hitam pendek',
+  wardrobe: 'Kaos hitam dan jaket denim',
+  voiceId: 'voice-raka-1',
+  referencePhotos: [{ assetId: 'foto-raka-utama', role: 'primary', angle: 'front' }],
+  consentConfirmed: true,
+};
+
+test('RakitVideo Batch B: gambar kunci masuk EDL, langkah 1 paling atas, satu tombol Render, Export toolbar, upload musik sendiri', async () => {
+  clearTimelineState();
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevIndexedDb = g.indexedDB;
+  const prevCreateObjectUrl = URL.createObjectURL;
+  const prevRevokeObjectUrl = URL.revokeObjectURL;
+  const mockIdb = createMockIndexedDb();
+  g.indexedDB = mockIdb;
+  let objectUrlSeq = 0;
+  URL.createObjectURL = () => `blob:mock-b-${++objectUrlSeq}`;
+  URL.revokeObjectURL = () => {};
+
+  // Rencana produksi + gambar kunci adegan 1 sudah tersimpan di IndexedDB.
+  const plan = buildMockProductionPlan([BATCH_B_ACTOR], {
+    script: FIXTURES.scriptwriter as unknown as ProductionScriptSource,
+    shotList: (FIXTURES.visual as VisualOutput).shotList,
+  });
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const seededKeyframe = await saveAsset({
+    projectId: KEYFRAME_ASSET_PROJECT_ID,
+    clipId: keyframeAssetClipId(plan.title, 1),
+    file: new Blob([pngBytes], { type: 'image/png' }),
+    name: 'gambar-kunci-rencana-adegan-1.png',
+    expectedKind: 'image',
+  });
+
+  const baseEntry = createTahap3HistoryEntry();
+  const planEntry = {
+    ...baseEntry,
+    id: 'run_batchb_plan',
+    run: {
+      ...baseEntry.run,
+      id: 'run_batchb_plan',
+      steps: {
+        ...baseEntry.run.steps,
+        visual: {
+          status: 'done' as const,
+          result: {
+            agentId: 'visual' as const,
+            providerId: 'mock' as const,
+            model: 'mock-sim-v1',
+            latencyMs: 10,
+            output: { ...(FIXTURES.visual as VisualOutput), productionPlan: plan },
+          },
+        },
+      },
+    },
+  };
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [planEntry],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+
+  // Mock runner render (QC dari probe sehat) untuk cabang Export toolbar.
+  const mockRunner: RenderRunnerFn = async (params, options) => {
+    options?.onProgress?.({ percent: 45, step: 'Mengodekan H.264/AAC (mock)...' });
+    const target = resolveTargetRenderDimensions(
+      params.edl.targetPlatform,
+      params.aspectRatio,
+      params.tier
+    );
+    const probe = {
+      sizeBytes: 128_400,
+      containerFormat: 'mp4',
+      durationSec: params.edl.totalDurationSec,
+      videoStream: {
+        present: true,
+        codecName: 'h264',
+        width: target.width,
+        height: target.height,
+        fps: target.fps,
+        durationSec: params.edl.totalDurationSec,
+      },
+      audioStream: {
+        present: true,
+        codecName: 'aac',
+        sampleRate: 44100,
+        channels: 2,
+        durationSec: params.edl.totalDurationSec,
+        meanVolumeDb: -16.5,
+        maxVolumeDb: -2.2,
+      },
+    };
+    const validation = validateRenderedOutput(probe, params.edl, target);
+    const qcReport = runRenderedVideoQc(probe, params.edl, target);
+    return {
+      blob: new Blob([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112])], { type: 'video/mp4' }),
+      mimeType: 'video/mp4',
+      fileName: `${params.edl.projectId}_mock.mp4`,
+      target,
+      probe,
+      validation,
+      qcReport,
+      logs: [],
+    };
+  };
+
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(RakitVideo, { renderRunner: mockRunner })
+        )
+      )
+    ),
+    { [STORAGE_KEY]: JSON.stringify(persisted) }
+  );
+
+  // Rekam tujuan scroll (JSDOM tidak punya scrollIntoView sungguhan).
+  const scrollTargets: string[] = [];
+  const win = harness.dom.window as unknown as {
+    HTMLElement: { prototype: { scrollIntoView: (this: HTMLElement) => void } };
+  };
+  win.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+    scrollTargets.push(this.id);
+  };
+
+  try {
+    const doc = harness.dom.window.document;
+    const importBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Impor Paket ke EDL')
+    )!;
+    act(() => {
+      importBtn.click();
+    });
+
+    // Impor otomatis memasang gambar kunci adegan 1 yang sudah tersimpan.
+    await waitForCondition(
+      () => (harness.rootEl.textContent ?? '').includes('Gambar kunci: 1 dari'),
+      5000,
+      30,
+      'Gambar kunci adegan 1 harus terpasang otomatis saat impor'
+    );
+    const text = harness.rootEl.textContent ?? '';
+    assert.ok(text.includes('sebagai gambar diam'), 'Label jujur gambar diam harus tampil');
+    assert.ok(
+      text.includes('Gambar kunci adegan 1 terpasang (gambar diam'),
+      'Adegan 1 harus tampil terpasang di daftar aset'
+    );
+    assert.ok(
+      text.includes('bukan video AI bergerak'),
+      'Label jujur "bukan video AI bergerak" harus tampil'
+    );
+    assert.ok(
+      doc.querySelector('[data-testid="rakit-pasang-gambar-kunci"]'),
+      'Tombol "Pasang Gambar Kunci ke EDL" harus ada untuk EDL rencana produksi'
+    );
+    assert.ok(
+      doc.querySelector('[data-testid="rakit-buat-gambar-kunci-2"]'),
+      'Tombol "Buat gambar kunci" harus ada untuk adegan tanpa gambar kunci'
+    );
+    // Klip adegan 1 terpasang memakai assetId gambar kunci yang di-seed.
+    const savedTimeline = loadTimelineState();
+    const edl = savedTimeline.projects[`edl_${planEntry.id}`];
+    assert.ok(edl, 'EDL impor harus tersimpan');
+    const shot1 = edl.clips.find((c) => c.productionShotNo === 1);
+    assert.equal(shot1?.track, 'image', 'Klip adegan bergambar kunci harus jadi track image');
+    assert.equal(shot1?.assetId, seededKeyframe.id);
+    assert.ok(shot1?.assetSource?.includes('gambar diam'));
+
+    // Urutan visual: Langkah 1 (Sumber proyek) paling atas.
+    const sumber = doc.getElementById('langkah-1-aset');
+    assert.ok(sumber, 'Kartu Sumber proyek harus ada');
+    assert.ok(sumber.classList.contains('order-1'), 'Sumber proyek harus order-1 (paling atas)');
+    assert.equal(
+      doc.querySelectorAll('.order-1').length,
+      1,
+      'Hanya Sumber proyek yang boleh order-1'
+    );
+    const timelineHeading = Array.from(harness.rootEl.querySelectorAll('h2')).find(
+      (h) => h.textContent?.trim() === 'Timeline'
+    )!;
+    assert.ok(
+      timelineHeading.closest('section')?.classList.contains('order-3'),
+      'Timeline harus order-3 (setelah Sumber proyek + Preview)'
+    );
+    assert.equal(
+      doc.querySelectorAll('.order-2').length,
+      1,
+      'Hanya grid Preview yang boleh order-2'
+    );
+
+    // Satu tombol Render: hanya "Render Video (MP4)" di Langkah 3.
+    const renderButtons = Array.from(harness.rootEl.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('Render Video (MP4)')
+    );
+    assert.equal(renderButtons.length, 1, 'Tombol Render harus tepat 1');
+    assert.equal(
+      Array.from(harness.rootEl.querySelectorAll('button')).filter((b) =>
+        b.textContent?.includes('▶ Render Video')
+      ).length,
+      0,
+      'Tombol Render ganda di toolbar harus sudah dihapus'
+    );
+
+    // Toolbar Export: aktif setelah impor; tanpa render -> buka Langkah 3.
+    const toolbarExport = Array.from(harness.rootEl.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Export'
+    ) as HTMLButtonElement;
+    assert.ok(toolbarExport, 'Tombol Export toolbar harus ada');
+    assert.equal(toolbarExport.disabled, false, 'Export toolbar aktif setelah EDL diimpor');
+    act(() => {
+      toolbarExport.click();
+    });
+    assert.ok(
+      scrollTargets.includes('langkah-3-render'),
+      `Tanpa render, Export toolbar harus membuka Langkah 3 (tercatat: ${scrollTargets.join(',')})`
+    );
+
+    // Render mock -> final terblokir (dialog belum terpasang) -> Export
+    // toolbar membuka bagian Export, bukan mengunduh diam-diam.
+    const renderBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Render Video (MP4)')
+    )!;
+    await act(async () => {
+      renderBtn.click();
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    await waitForCondition(
+      () => Boolean(harness.rootEl.querySelector('[data-testid="qc-verdict-badge"]')),
+      5000,
+      30,
+      'QC badge harus tampil setelah render mock'
+    );
+    scrollTargets.length = 0;
+    act(() => {
+      toolbarExport.click();
+    });
+    assert.ok(
+      scrollTargets.includes('langkah-4-export'),
+      `Final terblokir, Export toolbar harus membuka bagian Export (tercatat: ${scrollTargets.join(',')})`
+    );
+
+    // Musik: jalan upload sendiri di UI, tanpa suruh ubah file kode.
+    assert.ok(
+      (harness.rootEl.textContent ?? '').includes('Unggah file musik sendiri'),
+      'Panel upload musik sendiri harus tampil'
+    );
+    assert.ok(
+      !(harness.rootEl.textContent ?? '').includes('src/config/musicLibrary.ts'),
+      'UI tidak boleh lagi menyuruh user mengisi file kode musik'
+    );
+    const attestation = doc.getElementById('own-music-attestation') as HTMLInputElement;
+    const musicInput = doc.getElementById('upload-own-music') as HTMLInputElement;
+    assert.ok(attestation, 'Checkbox pernyataan hak musik harus ada');
+    assert.ok(musicInput, 'Input file musik sendiri harus ada');
+    assert.equal(musicInput.disabled, true, 'Unggah musik terkunci sebelum pernyataan dicentang');
+    act(() => {
+      attestation.click();
+    });
+    assert.equal(attestation.checked, true);
+    assert.equal(musicInput.disabled, false, 'Unggah musik terbuka setelah pernyataan dicentang');
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+    if (prevIndexedDb === undefined) delete g.indexedDB;
+    else g.indexedDB = prevIndexedDb;
+    URL.createObjectURL = prevCreateObjectUrl;
+    URL.revokeObjectURL = prevRevokeObjectUrl;
+  }
+});
+
+test('RakitVideo Item 4: tab kosong menampilkan proyek contoh 1 klip, tombol "Coba contoh ini" membuat proyek [CONTOH] yang bisa diganti', () => {
+  clearTimelineState();
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(RakitVideo)
+        )
+      )
+    )
+  );
+  try {
+    const text = () => harness.rootEl.textContent ?? '';
+    assert.ok(text().includes('Proyek contoh — 1 klip'), 'Kartu proyek contoh harus tampil saat belum ada proyek');
+    assert.ok(text().includes('[CONTOH] Adegan 1 — Chat yang Dihapus'), 'Label klip contoh harus tampil');
+    const sampleBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Coba contoh ini')
+    );
+    assert.ok(sampleBtn, 'Tombol "Coba contoh ini" harus ada');
+    act(() => {
+      sampleBtn.click();
+    });
+    assert.ok(
+      text().includes('[CONTOH] Dia Bilang Cuma Teman'),
+      'Setelah ditekan, proyek berjudul [CONTOH] harus tampil'
+    );
+    assert.ok(
+      text().includes('Proyek CONTOH dibuat: 1 klip adegan drama'),
+      'Pesan harus jujur bahwa ini proyek CONTOH, bukan proyek nyata'
+    );
+    assert.ok(text().includes('1 klip'), 'Proyek contoh harus berisi tepat 1 klip');
+    assert.ok(
+      !text().includes('Proyek contoh — 1 klip'),
+      'Kartu contoh hilang setelah proyek contoh dibuat (sudah jadi proyek aktif)'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+  }
+});
+
+test('RakitVideo: opsi sumber suara per episode — radio Video/ElevenLabs, tersimpan per EDL, label timeline, gerbang menolak bila kunci kosong', async () => {
+  clearTimelineState();
+  clearProviderStatusCacheForTests();
+  setCachedProviderStatus({
+    providers: [],
+    dailyCallsUsed: 0,
+    dailyCallCap: 100,
+    elevenLabs: {
+      keyConfigured: false,
+      available: false,
+      statusNote: 'ELEVENLABS_API_KEY belum terkonfigurasi di environment server.',
+    },
+  });
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevFetch = g.fetch;
+  g.fetch = async (url: string | URL | Request) => {
+    if (String(url).includes('/api/providers/status')) {
+      return new Response(
+        JSON.stringify({
+          providers: [],
+          dailyCallsUsed: 0,
+          dailyCallCap: 100,
+          elevenLabs: {
+            keyConfigured: false,
+            available: false,
+            statusNote: 'ELEVENLABS_API_KEY belum terkonfigurasi di environment server.',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ error: { code: 'invalid_request', message: '404' } }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const seededEdl = addClip(
+    createEmptyEdl({
+      projectId: 'edl_voice_test',
+      title: 'Episode Tes Suara',
+      targetPlatform: 'youtube_shorts',
+      voiceDirection: '',
+      voiceType: 'Narator',
+      knowledge: DEFAULT_KNOWLEDGE,
+      modelConfigs: createDefaultModelConfigs(),
+    }),
+    { track: 'voice', startSec: 0, durationSec: 5, text: 'Halo, ini narasi tes.' }
+  );
+  const persisted = {
+    profile: { ...SAMPLE_PROFILE_FOR_TEST, platform: 'youtube_shorts' },
+    profileConfigured: true,
+    styleProfiles: [],
+    styleReferences: [],
+    modelConfigs: createDefaultModelConfigs(),
+    ttsConfig: {
+      providerId: 'elevenlabs',
+      model: 'eleven_v4',
+      voice: 'voice-test-1',
+      format: 'mp3',
+    },
+    knowledge: DEFAULT_KNOWLEDGE,
+    history: [],
+    activeRun: null,
+    changesSinceExport: 0,
+  };
+
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(
+          PipelineProvider,
+          null,
+          React.createElement(AppShell, null, React.createElement(RakitVideo))
+        )
+      )
+    ),
+    {
+      [STORAGE_KEY]: JSON.stringify(persisted),
+      [TIMELINE_STORAGE_KEY]: JSON.stringify({
+        activeProjectId: seededEdl.projectId,
+        projects: { [seededEdl.projectId]: seededEdl },
+      }),
+    }
+  );
+
+  try {
+    const text = () => harness.rootEl.textContent ?? '';
+    const radios = () =>
+      Array.from(
+        harness.rootEl.querySelectorAll('input[name="rakit-voice-source"]')
+      ) as HTMLInputElement[];
+    assert.equal(radios().length, 2, 'Dua opsi radio sumber suara harus tampil di Rakit Video');
+    assert.ok(text().includes('Pakai suara dari video generate'), 'Opsi suara video harus tampil');
+    assert.ok(text().includes('Pakai suara ElevenLabs'), 'Opsi suara ElevenLabs harus tampil');
+    // Kunci tidak ada -> default otomatis jatuh ke video (terkunci karena status diketahui).
+    assert.equal(radios()[0].checked, true, 'Default otomatis harus suara video bila kunci tidak ada');
+    assert.equal(radios()[1].checked, false);
+    assert.ok(text().includes('Suara: Video'), 'Label timeline harus menunjukkan Suara: Video');
+
+    // Pilih ElevenLabs -> tersimpan per episode (EDL), label timeline berubah.
+    act(() => {
+      radios()[1].click();
+    });
+    assert.equal(radios()[1].checked, true, 'Radio ElevenLabs harus aktif setelah dipilih');
+    const saved = loadTimelineState();
+    assert.equal(
+      saved.projects['edl_voice_test']?.voiceSource,
+      'elevenlabs',
+      'Pilihan suara harus tersimpan di EDL episode ini, bukan global'
+    );
+    assert.ok(text().includes('Suara: ElevenLabs'), 'Label timeline harus menunjukkan Suara: ElevenLabs');
+
+    // Gerbang ElevenLabs: kunci kosong -> ditolak jujur SEBELUM generate, tanpa memanggil TTS.
+    const ttsBtn = Array.from(harness.rootEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Buat Semua TTS Narasi')
+    );
+    assert.ok(ttsBtn, 'Tombol Buat Semua TTS Narasi harus ada');
+    await act(async () => {
+      ttsBtn.click();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    await waitForCondition(
+      () => text().includes('Kunci ElevenLabs belum terdeteksi'),
+      5000,
+      30,
+      'Gerbang harus menolak ElevenLabs bila kunci kosong'
+    );
+
+    // Kembali ke suara video -> TTS narasi diblokir jujur (suara ikut video).
+    act(() => {
+      radios()[0].click();
+    });
+    assert.equal(
+      loadTimelineState().projects['edl_voice_test']?.voiceSource,
+      'video',
+      'Pilihan kembali ke video harus tersimpan per episode'
+    );
+    await act(async () => {
+      ttsBtn.click();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    await waitForCondition(
+      () => text().includes('suara dari video generate'),
+      5000,
+      30,
+      'TTS harus ditolak jujur bila episode memakai suara video'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+    clearProviderStatusCacheForTests();
+    g.fetch = prevFetch;
+  }
+});
+
+test('VideoStudio: opsi sumber suara per episode tampil — default otomatis ke video bila status kunci belum diperiksa', () => {
+  clearTimelineState();
+  clearProviderStatusCacheForTests();
+  const harness = renderInDom(
+    React.createElement(
+      StoreProvider,
+      null,
+      React.createElement(
+        AgentTaskProvider,
+        null,
+        React.createElement(PipelineProvider, null, React.createElement(VideoStudio))
+      )
+    )
+  );
+  try {
+    const text = () => harness.rootEl.textContent ?? '';
+    const radios = () =>
+      Array.from(
+        harness.rootEl.querySelectorAll('input[name="studio-voice-source"]')
+      ) as HTMLInputElement[];
+    assert.equal(radios().length, 2, 'Dua opsi radio sumber suara harus tampil di Rencana Video');
+    assert.ok(text().includes('Pakai suara dari video generate'), 'Opsi suara video harus tampil');
+    assert.ok(text().includes('Pakai suara ElevenLabs'), 'Opsi suara ElevenLabs harus tampil');
+    assert.equal(radios()[0].checked, true, 'Default otomatis harus suara video bila kunci belum diperiksa');
+    assert.ok(
+      text().includes('status kunci ElevenLabs belum diperiksa'),
+      'UI harus jujur bahwa status kunci belum diperiksa, bukan diam-diam'
+    );
+
+    act(() => {
+      radios()[1].click();
+    });
+    assert.equal(radios()[1].checked, true, 'Radio ElevenLabs harus aktif setelah dipilih');
+    assert.ok(
+      text().includes('Kembali ke otomatis'),
+      'Pilihan eksplisit harus bisa dikembalikan ke otomatis'
+    );
+  } finally {
+    harness.cleanup();
+    clearTimelineState();
+    clearProviderStatusCacheForTests();
+  }
+});

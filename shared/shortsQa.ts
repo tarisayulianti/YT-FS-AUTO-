@@ -9,7 +9,7 @@ export const SHORTS_HOOK_WINDOW_SEC = 5;
 export const ShortsQaCheckIdSchema = z.enum([
   'duration_max_60s',
   'aspect_vertical_9_16',
-  'hook_first_30s',
+  'hook_first_5s',
   'readable_subtitles',
 ]);
 export type ShortsQaCheckId = z.infer<typeof ShortsQaCheckIdSchema>;
@@ -107,7 +107,7 @@ export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport
       : `Rasio aspek "${ratioClean || 'tidak diketahui'}" bukan format vertikal 9:16.`,
   };
 
-  // 3. Hook dalam 30 detik pertama
+  // 3. Hook dalam 5 detik pertama
   const voiceClips = edl
     ? edl.clips.filter((c) => c.track === 'voice').slice().sort((a, b) => a.startSec - b.startSec)
     : [];
@@ -128,7 +128,7 @@ export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport
     (resolvedHookDur === undefined || resolvedHookDur <= SHORTS_HOOK_WINDOW_SEC);
 
   const hookItem: ShortsQaItem = {
-    id: 'hook_first_30s',
+    id: 'hook_first_5s',
     label: `Hook di ${SHORTS_HOOK_WINDOW_SEC} detik pertama`,
     status: hookPass ? 'pass' : 'fail',
     detail: hookPass
@@ -142,9 +142,20 @@ export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport
     : edl
     ? extractSubtitleCuesFromEdl(edl)
     : [];
-  const hasEdlOrExplicitSubtitles = cues.some((c) => c.text.trim().length > 0);
+  const readableCue = (text: string, durationSec: number) => {
+    const clean = text.trim();
+    if (!clean || durationSec <= 0) return false;
+    const charsPerSecond = clean.length / durationSec;
+    const longestLine = Math.max(...clean.split('\n').map((line) => line.trim().length));
+    return charsPerSecond <= 25 && longestLine <= 48;
+  };
+  const hasEdlOrExplicitSubtitles =
+    cues.length > 0 && cues.every((c) => readableCue(c.text, c.endSec - c.startSec));
   const hasScriptSubtitles = Boolean(
-    !edl && params.script?.script.some((s) => s.onScreenText.trim().length > 0)
+    !edl &&
+      params.script &&
+      params.script.script.length > 0 &&
+      params.script.script.every((s) => readableCue(s.onScreenText, s.durationSec))
   );
   const readablePass = hasEdlOrExplicitSubtitles || hasScriptSubtitles;
 
@@ -154,7 +165,7 @@ export function evaluateShortsQa(params: EvaluateShortsQaParams): ShortsQaReport
     status: readablePass ? 'pass' : 'fail',
     detail: readablePass
       ? `${cues.length > 0 ? cues.length : params.script?.script.length ?? 0} segmen subtitle/teks layar siap ditampilkan.`
-      : 'Subtitle atau teks layar belum tersedia pada EDL/naskah.',
+      : 'Subtitle/teks layar belum tersedia atau tidak terbaca (terlalu panjang/cepat: maks 25 karakter/detik, 48 karakter per baris).',
   };
 
   const items = [durationItem, verticalItem, hookItem, subtitleItem];

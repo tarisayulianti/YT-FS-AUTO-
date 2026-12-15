@@ -20,7 +20,7 @@ import {
   type EdlTrackAudioLevel,
   type EdlTtsAttribution,
 } from '../../shared/edl';
-import type { AgentModelConfig, KnowledgeBlock, Platform } from '../../shared/schemas';
+import type { AgentModelConfig, KnowledgeBlock, Platform, VoiceSource } from '../../shared/schemas';
 
 export const TIMELINE_STORAGE_KEY = 'faceless_studio_edl_timeline_v1';
 
@@ -63,6 +63,8 @@ export interface CreateEmptyEdlParams {
   targetPlatform: Platform;
   voiceDirection?: string;
   voiceType?: string;
+  /** Sumber suara episode ini (per proyek, bukan global). */
+  voiceSource?: VoiceSource;
   knowledge?: readonly KnowledgeBlock[];
   modelConfigs?: readonly AgentModelConfig[];
 }
@@ -93,6 +95,7 @@ export function createEmptyEdl(params: CreateEmptyEdlParams): EdlProject {
       direction: params.voiceDirection ?? '',
       voiceType: params.voiceType,
     },
+    ...(params.voiceSource ? { voiceSource: params.voiceSource } : {}),
     clips: [],
     knowledgeRefs: toEdlKnowledgeRefs(params.knowledge ?? [], params.targetPlatform),
     modelRefs,
@@ -370,6 +373,30 @@ export function setEdlTtsAttribution(
   return EdlProjectSchema.parse({
     ...validatedEdl,
     ttsModelRef,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Ubah sumber suara episode ini (per proyek EDL, tersimpan di timeline
+ * localStorage bersama EDL). Tidak menyentuh default global / ttsConfig.
+ */
+export function setEdlVoiceSource(edl: EdlProject, voiceSource: VoiceSource): EdlProject {
+  const validatedEdl = EdlProjectSchema.parse(edl);
+  return EdlProjectSchema.parse({
+    ...validatedEdl,
+    voiceSource,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+/** Kembalikan sumber suara ke otomatis (hapus pilihan eksplisit per episode). */
+export function clearEdlVoiceSource(edl: EdlProject): EdlProject {
+  const validatedEdl = EdlProjectSchema.parse(edl);
+  const { voiceSource: _removed, ...rest } = validatedEdl;
+  void _removed;
+  return EdlProjectSchema.parse({
+    ...rest,
     updatedAt: new Date().toISOString(),
   });
 }

@@ -6,9 +6,26 @@ import { FIXTURES } from './providers/mockFixtures';
 import { AUTO_FREE_FALLBACK_MODELS } from '../shared/constants';
 import { evaluateModelPolicy } from '../shared/modelPolicy';
 import type { AgentModelConfig, ProviderId } from '../shared/schemas';
-import { clearCatalogFreeModelsForTests, recordCatalogFreeModels } from './config';
+import {
+  clearCatalogFreeModelsForTests,
+  getEnv,
+  getValidatedOpenRouterBaseUrl,
+  isOpenRouterBaseUrlAllowed,
+  recordCatalogFreeModels,
+} from './config';
 import { callNousChat } from './providers/nous';
-import { callOpenRouterChat } from './providers/openrouter';
+import {
+  callOpenRouterChat,
+  callOpenRouterTts,
+  fetchOpenRouterModels,
+  openrouterProvider,
+} from './providers/openrouter';
+import {
+  DEFAULT_MODEL_CONFIGS,
+  DEFAULT_OPENROUTER_MODEL,
+  detectModelPreset,
+  MODEL_PRESETS,
+} from '../shared/defaults';
 import { listStatus } from './providers/registry';
 import { withRetryAndFallback } from './providers/retry';
 import type { LLMProvider, LLMRequest } from './providers/types';
@@ -18,12 +35,11 @@ const SAMPLE_ENV_KEYS = [
   'HOST',
   'GEMINI_API_KEY',
   'OPENROUTER_API_KEY',
+  'OPENROUTER_BASE_URL',
   'NOUS_API_KEY',
-  'APINEX_API_KEY',
   'GEMINI_MODEL_ALLOWLIST',
   'OPENROUTER_MODEL_ALLOWLIST',
   'NOUS_MODEL_ALLOWLIST',
-  'APINEX_MODEL_ALLOWLIST',
   'AUTO_FREE_FALLBACK',
 ] as const;
 
@@ -96,44 +112,47 @@ test('V-01 paritas server-klien: evaluateModelPolicy(status.modelPolicy) identik
     // Loopback (restricted: false) -> semua diizinkan
     { label: 'loopback gemini default', env: { HOST: '127.0.0.1' }, providerId: 'gemini', model: 'gemini-4-hydrogen' },
     { label: 'loopback gemini custom', env: { HOST: '127.0.0.1' }, providerId: 'gemini', model: 'gemini-2.5-pro' },
-    { label: 'loopback openrouter paid', env: { HOST: '127.0.0.1' }, providerId: 'openrouter', model: 'anthropic/claude-4-opus' },
-    { label: 'loopback nous paid', env: { HOST: '127.0.0.1' }, providerId: 'nous', model: 'Hermes-4-405B' },
-    { label: 'loopback apinex paid', env: { HOST: 'localhost' }, providerId: 'apinex', model: 'claude-fable-5.1' },
-    // Non-loopback default (restricted: true, explicit: false)
+    // Non-loopback, allowlist env kosong -> model pilihan user diterima
     { label: '0.0.0.0 gemini default', env: { HOST: '0.0.0.0' }, providerId: 'gemini', model: 'gemini-4-hydrogen' },
-    { label: '0.0.0.0 gemini non-default blocked', env: { HOST: '0.0.0.0' }, providerId: 'gemini', model: 'gemini-2.5-pro' },
-    { label: '0.0.0.0 openrouter :free allowed', env: { HOST: '0.0.0.0' }, providerId: 'openrouter', model: 'qwen/qwen-2.5-7b:free' },
-    { label: '0.0.0.0 openrouter paid blocked', env: { HOST: '0.0.0.0' }, providerId: 'openrouter', model: 'anthropic/claude-4-opus' },
-    { label: '0.0.0.0 openrouter catalog free allowed', env: { HOST: '0.0.0.0' }, providerId: 'openrouter', model: 'zero-cost-catalog-id', catalogFree: ['zero-cost-catalog-id'] },
-    { label: '0.0.0.0 nous :free allowed', env: { HOST: '0.0.0.0' }, providerId: 'nous', model: 'Hermes-4-70B:free' },
-    { label: '0.0.0.0 nous paid blocked', env: { HOST: '0.0.0.0' }, providerId: 'nous', model: 'Hermes-4-405B' },
-    { label: '0.0.0.0 apinex free/* allowed', env: { HOST: '0.0.0.0' }, providerId: 'apinex', model: 'free/deepseek-v4.1-flash' },
-    { label: '0.0.0.0 apinex paid blocked', env: { HOST: '0.0.0.0' }, providerId: 'apinex', model: 'claude-fable-5.1' },
+    { label: '0.0.0.0 gemini non-default allowed (allowlist kosong)', env: { HOST: '0.0.0.0' }, providerId: 'gemini', model: 'gemini-2.5-pro' },
     { label: '0.0.0.0 mock always allowed', env: { HOST: '0.0.0.0' }, providerId: 'mock', model: 'mock-sim-v1' },
+    { label: 'loopback gemini flash', env: { HOST: '127.0.0.1' }, providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+    { label: '0.0.0.0 gemini flash', env: { HOST: '0.0.0.0' }, providerId: 'gemini', model: 'gemini-2.5-flash' },
+    { label: 'localhost gemini pro', env: { HOST: 'localhost' }, providerId: 'gemini', model: 'gemini-2.5-pro' },
+    { label: '0.0.0.0 mock custom', env: { HOST: '0.0.0.0' }, providerId: 'mock', model: 'mock-custom' },
+    { label: 'loopback mock', env: { HOST: '127.0.0.1' }, providerId: 'mock', model: 'mock-sim-v1' },
+    { label: 'loopback gemini lite', env: { HOST: '127.0.0.1' }, providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+    { label: '0.0.0.0 gemini lite', env: { HOST: '0.0.0.0' }, providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+    { label: 'localhost mock', env: { HOST: 'localhost' }, providerId: 'mock', model: 'mock-sim-v1' },
+{ label: '0.0.0.0 gemini hydrogen', env: { HOST: '0.0.0.0' }, providerId: 'gemini', model: 'gemini-4-hydrogen' },
+    { label: 'loopback gemini flash 2', env: { HOST: '127.0.0.1' }, providerId: 'gemini', model: 'gemini-2.5-flash' },
+    { label: 'localhost gemini lite', env: { HOST: 'localhost' }, providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+    { label: '0.0.0.0 mock lite', env: { HOST: '0.0.0.0' }, providerId: 'mock', model: 'mock-lite' },
+    { label: 'loopback gemini pro 2', env: { HOST: '127.0.0.1' }, providerId: 'gemini', model: 'gemini-2.5-pro' },
     // Explicit allowlist overrides free patterns even on loopback or 0.0.0.0
     {
-      label: 'explicit openrouter allowlist allows listed model',
-      env: { HOST: '127.0.0.1', OPENROUTER_MODEL_ALLOWLIST: 'openai/gpt-4.1-mini' },
-      providerId: 'openrouter',
-      model: 'openai/gpt-4.1-mini',
-    },
-    {
-      label: 'explicit openrouter allowlist blocks unlisted :free',
-      env: { HOST: '127.0.0.1', OPENROUTER_MODEL_ALLOWLIST: 'openai/gpt-4.1-mini' },
-      providerId: 'openrouter',
-      model: 'meta-llama/llama-3.3-70b:free',
-    },
-    {
-      label: 'explicit apinex allowlist blocks unlisted free/*',
-      env: { HOST: '0.0.0.0', APINEX_MODEL_ALLOWLIST: 'free/gemini-4-hydrogen' },
-      providerId: 'apinex',
-      model: 'free/qwen-3.8-max',
+      label: 'explicit gemini allowlist allows listed',
+      env: { HOST: '0.0.0.0', GEMINI_MODEL_ALLOWLIST: 'gemini-4-hydrogen' },
+      providerId: 'gemini',
+      model: 'gemini-4-hydrogen',
     },
     {
       label: 'explicit gemini allowlist blocks unlisted',
       env: { HOST: '127.0.0.1', GEMINI_MODEL_ALLOWLIST: 'gemini-4-hydrogen,gemini-2.5-pro' },
       providerId: 'gemini',
       model: 'gemini-1.5-pro',
+    },
+    {
+      label: 'explicit gemini allowlist blocks flash',
+      env: { HOST: '127.0.0.1', GEMINI_MODEL_ALLOWLIST: 'gemini-4-hydrogen' },
+      providerId: 'gemini',
+      model: 'gemini-2.5-flash',
+    },
+    {
+      label: 'explicit gemini allowlist allows flash',
+      env: { HOST: '0.0.0.0', GEMINI_MODEL_ALLOWLIST: 'gemini-2.5-flash' },
+      providerId: 'gemini',
+      model: 'gemini-2.5-flash',
     },
     {
       label: 'explicit gemini allowlist allows second item',
@@ -154,16 +173,15 @@ test('V-01 paritas server-klien: evaluateModelPolicy(status.modelPolicy) identik
         GEMINI_MODEL_ALLOWLIST: undefined,
         OPENROUTER_MODEL_ALLOWLIST: undefined,
         NOUS_MODEL_ALLOWLIST: undefined,
-        APINEX_MODEL_ALLOWLIST: undefined,
         ...c.env,
       },
-      () => {
+      async () => {
         clearCatalogFreeModelsForTests();
         if (c.catalogFree) {
           recordCatalogFreeModels(c.providerId, c.catalogFree);
         }
 
-        const providersList = listStatus();
+        const providersList = await listStatus();
         const providerStatus = providersList.find((p) => p.id === c.providerId);
         assert.ok(providerStatus?.modelPolicy, `modelPolicy harus ada untuk ${c.providerId}`);
 
@@ -268,7 +286,7 @@ test('V-04: OpenRouter & Nous mempertahankan peran system/user/assistant/user da
   );
 });
 
-test('V-05: HTTP 402 pada OpenRouter & Nous memicu fallback gratis sekali (dan menghormati kontrol negatif 400/401/AUTO_FREE_FALLBACK=false/402 kedua)', async () => {
+test('V-05: HTTP 402 pada OpenRouter & Nous memicu fallback gratis pilihan user sekali (dan menghormati kontrol negatif 400/401/AUTO_FREE_FALLBACK=false/402 kedua)', async () => {
   const baseReq: LLMRequest = {
     system: 'sys',
     messages: [{ role: 'user', content: 'hi' }],
@@ -281,7 +299,10 @@ test('V-05: HTTP 402 pada OpenRouter & Nous memicu fallback gratis sekali (dan m
   };
 
   for (const pid of ['openrouter', 'nous'] as const) {
-    const fallbackModel = AUTO_FREE_FALLBACK_MODELS[pid];
+    // Fallback diuji sebagai parameter mekanisme retry, bukan konstanta
+    // default: default Nous dikosongkan (audit 11 Des 2026, belum terverifikasi).
+    const fallbackModel =
+      pid === 'nous' ? 'vendor/free-nous-test' : AUTO_FREE_FALLBACK_MODELS[pid];
     await withEnv(
       {
         OPENROUTER_API_KEY: 'test-or-key',
@@ -321,7 +342,7 @@ test('V-05: HTTP 402 pada OpenRouter & Nous memicu fallback gratis sekali (dan m
           },
         };
 
-        const okRes = await withRetryAndFallback(provider, baseReq, 'paid/model-x', [], () => {});
+        const okRes = await withRetryAndFallback(provider, baseReq, 'paid/model-x', [], () => {}, fallbackModel);
         assert.equal(okRes.modelUsed, fallbackModel);
         assert.deepEqual(calledModels, ['paid/model-x', fallbackModel]);
 
@@ -341,7 +362,7 @@ test('V-05: HTTP 402 pada OpenRouter & Nous memicu fallback gratis sekali (dan m
           },
         };
         await assert.rejects(
-          () => withRetryAndFallback(double402Provider, baseReq, 'paid/model-x', [], () => {}),
+          () => withRetryAndFallback(double402Provider, baseReq, 'paid/model-x', [], () => {}, fallbackModel),
           (err: unknown) => (err as { meta?: { errorKind?: string; upstreamStatus?: number } })?.meta?.errorKind === 'insufficient_balance'
         );
         assert.deepEqual(loopModels, ['paid/model-x', fallbackModel]);
@@ -363,7 +384,7 @@ test('V-05: HTTP 402 pada OpenRouter & Nous memicu fallback gratis sekali (dan m
             },
           };
           await assert.rejects(() =>
-            withRetryAndFallback(errProvider, baseReq, 'paid/model-x', [], () => {})
+            withRetryAndFallback(errProvider, baseReq, 'paid/model-x', [], () => {}, fallbackModel)
           );
           assert.deepEqual(non402Calls, ['paid/model-x']);
         }
@@ -399,7 +420,7 @@ test('V-05: HTTP 402 pada OpenRouter & Nous memicu fallback gratis sekali (dan m
           },
         };
         await assert.rejects(
-          () => withRetryAndFallback(disabledProvider, baseReq, 'paid/model-x', [], () => {}),
+          () => withRetryAndFallback(disabledProvider, baseReq, 'paid/model-x', [], () => {}, fallbackModel),
           (err: unknown) =>
             (err as { meta?: { errorKind?: string; upstreamStatus?: number } })?.meta?.errorKind ===
               'insufficient_balance' &&
@@ -746,3 +767,129 @@ test('W-08: extractJsonFromText tahan input 200.000 kurung kurawal tak seimbang 
 });
 
 
+
+test('Backend OpenRouter: default 8 agent, preset, base URL proxy, dan fail-closed URL asing', async () => {
+  assert.equal(DEFAULT_MODEL_CONFIGS.length, 8);
+  // Audit 11 Des 2026: tidak semua agent pakai model yang sama — Kepatuhan
+  // harus independen dari Penulis Naskah, dan agent visual pakai model
+  // yang menerima input gambar (Gemma 4 31B gratis, terverifikasi).
+  assert.ok(
+    DEFAULT_MODEL_CONFIGS.every((cfg) => cfg.providerId === 'gemini' && cfg.model.trim().length > 0)
+  );
+  const byAgent = new Map(DEFAULT_MODEL_CONFIGS.map((c) => [c.agentId, c.model]));
+  assert.equal(byAgent.get('scriptwriter'), 'gemini-4-hydrogen');
+  assert.notEqual(byAgent.get('compliance'), byAgent.get('scriptwriter'));
+  assert.equal(byAgent.get('visual'), 'gemini-3.5-flash-lite');
+  assert.equal(byAgent.get('style_analyst'), 'gemini-3.5-flash-lite');
+  assert.equal(detectModelPreset(DEFAULT_MODEL_CONFIGS), 'all_gemini');
+  assert.equal(detectModelPreset(MODEL_PRESETS.all_openrouter()), 'all_openrouter');
+  assert.equal(detectModelPreset(MODEL_PRESETS.all_gemini()), 'all_gemini');
+  assert.equal(detectModelPreset(MODEL_PRESETS.all_mock()), 'all_mock');
+
+  for (const allowed of [
+    'https://openrouter.ai/api/v1',
+    'http://127.0.0.1:8787/v1',
+    'http://localhost:8787/v1',
+  ]) {
+    assert.equal(isOpenRouterBaseUrlAllowed(allowed), true);
+    assert.equal(getValidatedOpenRouterBaseUrl(allowed), allowed);
+  }
+  assert.equal(isOpenRouterBaseUrlAllowed('https://example.com/v1'), false);
+  assert.equal(getValidatedOpenRouterBaseUrl('https://example.com/v1'), '');
+
+  const req: LLMRequest = {
+    system: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+    jsonMode: 'json_object',
+    maxTokens: 32,
+    temperature: null,
+    timeoutMs: 5_000,
+    useSearch: false,
+    schemaId: 'researcher',
+  };
+
+  await withEnv(
+    {
+      OPENROUTER_API_KEY: 'test-openrouter-key',
+      OPENROUTER_BASE_URL: 'http://127.0.0.1:8787/v1',
+    },
+    async () => {
+      assert.equal(getEnv().openrouterBaseUrl, 'http://127.0.0.1:8787/v1');
+      assert.equal(openrouterProvider.isAvailable(), true);
+
+      const urls: string[] = [];
+      const stubFetch = (async (url: string | URL | Request) => {
+        const textUrl = String(url);
+        urls.push(textUrl);
+        if (textUrl.endsWith('/chat/completions')) {
+          return new Response(
+            JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }],
+              usage: { total_tokens: 3 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (textUrl.endsWith('/models')) {
+          return new Response(JSON.stringify({ data: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (textUrl.endsWith('/audio/speech')) {
+          return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          });
+        }
+        throw new Error(`URL tidak terduga: ${textUrl}`);
+      }) as typeof fetch;
+
+      await callOpenRouterChat(req, DEFAULT_OPENROUTER_MODEL, stubFetch);
+      await fetchOpenRouterModels(stubFetch);
+      await callOpenRouterTts(
+        { model: 'test/tts', text: 'Halo', voice: 'alloy', format: 'mp3' },
+        stubFetch
+      );
+
+      assert.deepEqual(urls, [
+        'http://127.0.0.1:8787/v1/chat/completions',
+        'http://127.0.0.1:8787/v1/models',
+        'http://127.0.0.1:8787/v1/audio/speech',
+      ]);
+    }
+  );
+
+  await withEnv(
+    {
+      OPENROUTER_API_KEY: 'test-openrouter-key',
+      OPENROUTER_BASE_URL: 'https://example.com/v1',
+    },
+    async () => {
+      assert.equal(getEnv().openrouterBaseUrl, '');
+      assert.equal(openrouterProvider.isAvailable(), false);
+      assert.match(openrouterProvider.statusNote(), /fail-closed/);
+
+      let fetchCalls = 0;
+      const forbiddenFetch = (async () => {
+        fetchCalls += 1;
+        throw new Error('fetch tidak boleh dipanggil untuk base URL asing');
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () => callOpenRouterChat(req, DEFAULT_OPENROUTER_MODEL, forbiddenFetch),
+        /OPENROUTER_BASE_URL tidak valid/
+      );
+      await assert.rejects(() => fetchOpenRouterModels(forbiddenFetch), /OPENROUTER_BASE_URL tidak valid/);
+      await assert.rejects(
+        () =>
+          callOpenRouterTts(
+            { model: 'test/tts', text: 'Halo', voice: 'alloy', format: 'mp3' },
+            forbiddenFetch
+          ),
+        /OPENROUTER_BASE_URL tidak valid/
+      );
+      assert.equal(fetchCalls, 0);
+    }
+  );
+});

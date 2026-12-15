@@ -156,15 +156,6 @@ function findButton(container: ParentNode, text: string): HTMLButtonElement {
   return found as HTMLButtonElement;
 }
 
-function findCardSectionByTitle(container: ParentNode, titleText: string): HTMLElement {
-  const headings = Array.from(container.querySelectorAll('section h2'));
-  const h2 = headings.find((el) => (el.textContent ?? '').trim() === titleText);
-  assert.ok(h2, `Kartu dengan judul "${titleText}" harus ada di DOM`);
-  const section = h2.closest('section');
-  assert.ok(section, `Elemen <section> untuk "${titleText}" harus ada di DOM`);
-  return section as HTMLElement;
-}
-
 function setReactInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
   const proto =
     el.tagName === 'TEXTAREA'
@@ -258,7 +249,7 @@ test('V-01 DOM (ModelSettings): memperingatkan model yang akan ditolak server da
       React.createElement(PipelineProvider, null, React.createElement(ModelSettings))
     ),
     {
-      [STORAGE_KEY]: JSON.stringify({ modelConfigs: mixedConfigs }),
+      [STORAGE_KEY]: JSON.stringify({ modelConfigs: mixedConfigs, modelMigrationVersion: 2 }),
     }
   );
 
@@ -267,7 +258,9 @@ test('V-01 DOM (ModelSettings): memperingatkan model yang akan ditolak server da
       await new Promise((r) => setTimeout(r, 30));
     });
 
-    const researcherCard = findCardSectionByTitle(harness.rootEl, 'Periset');
+    act(() => { findButton(harness.rootEl, 'Model').click(); });
+    act(() => { findButton(harness.rootEl, 'Periset').click(); });
+    const researcherCard = harness.rootEl;
     const researcherAlerts = Array.from(researcherCard.querySelectorAll('[role="alert"]')).map(
       (el) => el.textContent ?? ''
     );
@@ -279,7 +272,11 @@ test('V-01 DOM (ModelSettings): memperingatkan model yang akan ditolak server da
 
     // Kartu Periset (disallowed) -> diblokir tanpa fetch('/api/agent/test') dan menampilkan pesan error blokir
     await act(async () => {
-      findButton(researcherCard, 'Tes Agent Ini').click();
+      // Tombol Tes di layar tugas (bukan Tes strip koneksi)
+      const tesBtns = Array.from(researcherCard.querySelectorAll('button')).filter(
+        (b) => (b.textContent ?? '').trim() === 'Tes'
+      );
+      tesBtns[tesBtns.length - 1].click();
       await new Promise((r) => setTimeout(r, 15));
     });
     assert.equal(agentTestCalls, 0, 'Model ditolak tidak boleh mengirim /api/agent/test');
@@ -289,9 +286,14 @@ test('V-01 DOM (ModelSettings): memperingatkan model yang akan ditolak server da
     assert.ok(blockedText.includes('anthropic/claude-4-opus'));
 
     // Kontrol negatif: kartu Penulis Naskah (allowed) -> memanggil /api/agent/test
-    const scriptwriterCard = findCardSectionByTitle(harness.rootEl, 'Penulis Naskah');
+    act(() => { findButton(harness.rootEl, 'Semua tugas').click(); });
+    act(() => { findButton(harness.rootEl, 'Penulis Naskah').click(); });
+    const scriptwriterCard = harness.rootEl;
     await act(async () => {
-      findButton(scriptwriterCard, 'Tes Agent Ini').click();
+      const tesBtns = Array.from(scriptwriterCard.querySelectorAll('button')).filter(
+        (b) => (b.textContent ?? '').trim() === 'Tes'
+      );
+      tesBtns[tesBtns.length - 1].click();
       await new Promise((r) => setTimeout(r, 15));
     });
     assert.equal(agentTestCalls, 1, 'Model diizinkan harus meneruskan /api/agent/test');
@@ -344,7 +346,7 @@ test('V-01 DOM (Pre-run Guard): Ideas dan VideoStudio memblokir /api/agent/run s
       null,
       React.createElement(AgentTaskProvider, null, React.createElement(Ideas))
     ),
-    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: blockedConfigs }) }
+    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: blockedConfigs, modelMigrationVersion: 2 }) }
   );
   try {
     await act(async () => {
@@ -368,7 +370,7 @@ test('V-01 DOM (Pre-run Guard): Ideas dan VideoStudio memblokir /api/agent/run s
         React.createElement(PipelineProvider, null, React.createElement(VideoStudio))
       )
     ),
-    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: blockedConfigs }) }
+    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: blockedConfigs, modelMigrationVersion: 2 }) }
   );
   try {
     const topicInput = blockedStudio.rootEl.querySelector('#studio-topic') as HTMLTextAreaElement;
@@ -399,7 +401,7 @@ test('V-01 DOM (Pre-run Guard): Ideas dan VideoStudio memblokir /api/agent/run s
       null,
       React.createElement(AgentTaskProvider, null, React.createElement(Ideas))
     ),
-    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: allowedConfigs }) }
+    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: allowedConfigs, modelMigrationVersion: 2 }) }
   );
   try {
     await act(async () => {
@@ -686,6 +688,39 @@ test('V-03 DOM (StyleReferenceAnalyzerForm): analyzeStyle bertahan melewati unmo
         { status: 200 }
       );
     }
+    if (u.includes('/api/style/analyze/jobs/')) {
+      const payload = FIXTURES.styleAnalyst as {
+        name: string;
+        attributes: Record<string, unknown>;
+      };
+      return new Response(
+        JSON.stringify({
+          jobId: 'job_v03',
+          status: 'completed',
+          startedAt: '2026-11-27T00:00:00Z',
+          finishedAt: '2026-11-27T00:00:05Z',
+          result: {
+            profile: {
+              id: 'sp_test_v03',
+              name: payload.name,
+              createdAt: '2026-11-27T00:00:00Z',
+              sourceSummary: 'Deskripsi test',
+              referenceIds: ['ref_1'],
+              attributes: payload.attributes,
+            },
+            result: {
+              agentId: 'style_analyst',
+              output: FIXTURES.styleAnalyst,
+              model: 'mock-sim-v1',
+              providerId: 'mock',
+              isMock: true,
+              latencyMs: 5,
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     if (u.includes('/api/style/analyze')) {
       capturedSignal = init?.signal ?? undefined;
       return new Promise<Response>((resolve, reject) => {
@@ -765,35 +800,19 @@ test('V-03 DOM (StyleReferenceAnalyzerForm): analyzeStyle bertahan melewati unmo
     assert.equal(capturedSignal.aborted, false, 'Unmount form tidak boleh membatalkan analyzeStyle server');
 
     // Selesaikan analyzeStyle -> Store langsung menyimpan profil gaya
-    const profilePayload = FIXTURES.styleAnalyst as {
-      name: string;
-      attributes: Record<string, unknown>;
-    };
     await act(async () => {
+      // POST job langsung balas id; hasil diambil polling GET status.
       resolveAnalyze(
         new Response(
           JSON.stringify({
-            profile: {
-              id: 'sp_test_v03',
-              name: profilePayload.name,
-              createdAt: '2026-11-27T00:00:00Z',
-              sourceSummary: 'Deskripsi test',
-              referenceIds: ['ref_1'],
-              attributes: profilePayload.attributes,
-            },
-            result: {
-              agentId: 'style_analyst',
-              output: FIXTURES.styleAnalyst,
-              model: 'mock-sim-v1',
-              providerId: 'mock',
-              isMock: true,
-              latencyMs: 5,
-            },
+            jobId: 'job_v03',
+            status: 'running',
+            startedAt: '2026-11-27T00:00:00Z',
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
+          { status: 202, headers: { 'Content-Type': 'application/json' } }
         )
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 2300));
     });
     assert.equal(savedProfileCount, 1);
   } finally {
@@ -985,7 +1004,7 @@ test('modelPolicyGuard: menyegarkan cache saat Pengaturan Model dibuka, jendela 
         React.createElement(ModelSettings)
       )
     ),
-    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: createDefaultModelConfigs('openrouter').map((c) => ({ ...c, providerId: 'openrouter', model: 'anthropic/claude-4-opus', fallbackModels: [] })) }) }
+    { [STORAGE_KEY]: JSON.stringify({ modelConfigs: createDefaultModelConfigs('openrouter').map((c) => ({ ...c, providerId: 'openrouter', model: 'anthropic/claude-4-opus', fallbackModels: [], modelMigrationVersion: 2 })) }) }
   );
   try {
     await act(async () => {
@@ -1159,6 +1178,7 @@ test('W-01 DOM: saat policy guard menolak, status kembali idle sehingga tombol t
         profile: SAMPLE_PROFILE_FOR_TEST,
         profileConfigured: true,
         modelConfigs: paidConfigs,
+        modelMigrationVersion: 2,
       }),
     }
   );
@@ -1194,7 +1214,7 @@ test('W-02 DOM (ComplianceView & AgentOutput): label Tidak ada temuan (heuristik
     verdict: 'pass',
     issues: [],
     similarityRisks: [],
-    notes: 'Pemeriksaan selesai.',
+    notes: 'Naskah hook, visual shot, dan packaging judul thumbnail diperiksa; tidak ada pelanggaran.',
   };
 
   // 1. Pencarian aktif + 3 sumber + 0 blok usang -> hijau, tanpa peringatan
@@ -1579,7 +1599,7 @@ test('W-07 DOM: radiogroup pada SetupChannel dan StyleReferenceAnalyzerForm memi
 
   try {
     const radiogroups = Array.from(harness.rootEl.querySelectorAll('[role="radiogroup"]'));
-    assert.equal(radiogroups.length, 3, 'Harus ada 3 radiogroup (Platform, Gaya Visual, Sumber Referensi)');
+    assert.equal(radiogroups.length, 4, 'Harus ada 4 radiogroup (Platform, Mode Konten, Gaya Visual, Sumber Referensi)');
 
     for (const rg of radiogroups) {
       const labelId = rg.getAttribute('aria-labelledby');
@@ -1620,9 +1640,9 @@ test('W-07 DOM: radiogroup pada SetupChannel dan StyleReferenceAnalyzerForm memi
     assert.equal(platformRadios[0].getAttribute('aria-checked'), 'true');
     assert.equal(harness.dom.window.document.activeElement, platformRadios[0]);
 
-    // Uji navigasi panah pada Sumber Referensi (radiogroups[2])
+    // Uji navigasi panah pada Sumber Referensi (radiogroups[3])
     const refRadios = Array.from(
-      radiogroups[2].querySelectorAll('[role="radio"]')
+      radiogroups[3].querySelectorAll('[role="radio"]')
     ) as HTMLButtonElement[];
     assert.equal(refRadios[0].getAttribute('aria-checked'), 'true');
     act(() => {
@@ -1700,6 +1720,7 @@ test('REQ-NEW-01 s.d. 04: staleKnowledgeCountAtRun, History search unrecorded, C
     },
     selection: { titleIndex: 0, hookIndex: 0 },
     profileSnapshot: {
+      contentMode: 'faceless',
       niche: 'Misteri',
       sensitiveNiche: false,
       audience: { ageRange: '18-24', interests: ['test'], level: 'Pemula' },

@@ -47,7 +47,6 @@ import {
   startNousDeviceFlow,
   disconnectNousOAuth,
 } from './providers/nousAuth';
-import { callApinexChat, fetchApinexModels } from './providers/apinex';
 import { fetchOpenRouterModels } from './providers/openrouter';
 import { withRetryAndFallback } from './providers/retry';
 import { runTwoStep } from './providers/searchTwoStep';
@@ -129,6 +128,21 @@ test('buildSystemPrompt merakit 8 bagian sesuai urutan BP 7.1', () => {
     assert.ok(idx > prevIdx, `Bagian "${m}" tidak berurutan.`);
     prevIdx = idx;
   }
+});
+
+test('buildSystemPrompt target Shorts tidak menyuntikkan pengetahuan long-form dan TikTok', () => {
+  const prompt = buildSystemPrompt({
+    agentId: 'scriptwriter',
+    schemaId: 'scriptwriter',
+    profile: SAMPLE_PROFILE_FOR_TEST,
+    blocks: DEFAULT_KNOWLEDGE,
+    config: DEFAULT_MODEL_CONFIGS.find((c) => c.agentId === 'scriptwriter')!,
+    targetPlatform: 'youtube_shorts',
+  });
+  assert.ok(prompt.includes('KNOWLEDGE_yt_shorts'));
+  assert.equal(prompt.includes('KNOWLEDGE_yt_longform'), false);
+  assert.equal(prompt.includes('KNOWLEDGE_tt_fyp'), false);
+  assert.ok(prompt.includes('section pertama wajib 3-5 detik'));
 });
 
 test('validateConfig menolak custom provider kosong dan media capability yang tidak didukung', () => {
@@ -213,7 +227,7 @@ test('rateLimiter dan consumeModelCall daily_cap memberlakukan batas permintaan 
   }
 });
 
-test('withRetryAndFallback berpindah ke fallback model setelah retryable error dan TIDAK me-retry output_truncated', async () => {
+test('withRetryAndFallback berpindah ke fallback model setelah retryable error dan me-retry output_truncated sekali dengan token lebih besar', async () => {
   const baseReq: LLMRequest = {
     system: 'sys',
     messages: [{ role: 'user', content: 'hi' }],
@@ -257,12 +271,15 @@ test('withRetryAndFallback berpindah ke fallback model setelah retryable error d
   assert.equal(callCount, 4); // 3 percobaan primary + 1 percobaan backup
   assert.equal(beforeCalls, 4);
 
-  // Truncated tidak di-retry
+  // Truncated: coba ulang sekali model yang sama dengan Max Tokens lebih
+  // besar (token bisa habis buat reasoning), baru error final.
   let truncCalls = 0;
+  const truncMaxTokens: number[] = [];
   const truncProvider: LLMProvider = {
     ...fallbackProvider,
-    async generate() {
+    async generate(req) {
       truncCalls += 1;
+      truncMaxTokens.push(req.maxTokens);
       return { text: '{"cut":', truncated: true };
     },
   };
@@ -271,7 +288,8 @@ test('withRetryAndFallback berpindah ke fallback model setelah retryable error d
     () => withRetryAndFallback(truncProvider, baseReq, 'primary', ['backup'], () => {}),
     (err: unknown) => err instanceof ProviderCallError && err.code === 'output_truncated'
   );
-  assert.equal(truncCalls, 1);
+  assert.equal(truncCalls, 2);
+  assert.ok(truncMaxTokens[1] > truncMaxTokens[0]);
 });
 
 test('Seluruh 9 mock FIXTURES lolos validateOutput sesuai schema masing-masing', () => {
@@ -725,8 +743,20 @@ test('registerRoutes melayani /api/healthz, endpoint API langsung, dan mengembal
     const notFoundRes = await fetch(`${base}/api/tidak-ada`);
     assert.equal(notFoundRes.status, 404);
     assert.equal(notFoundRes.headers.get('cache-control'), 'no-store');
-    const nfBody = (await notFoundRes.json()) as { error?: { code?: string } };
+    const nfBody = (await notFoundRes.json()) as { error?: { code?: string; message?: string } };
     assert.equal(nfBody.error?.code, 'invalid_request');
+    assert.match(nfBody.error?.message ?? '', /GET \/api\/tidak-ada/);
+
+    // 4. Route ide (POST /api/agent/run) terdaftar: payload invalid -> 400
+    // JSON spesifik, BUKAN 404 (regresi error Ide & Kalender 15 Des 2026).
+    const runRes = await fetch(`${base}/api/agent/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(runRes.status, 400);
+    const runBody = (await runRes.json()) as { error?: { message?: string } };
+    assert.match(runBody.error?.message ?? '', /Payload permintaan agent tidak valid/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     resetAuthStateForTests();
@@ -1387,150 +1417,6 @@ test('callNousChat mengekstrak pesan top-level HTTP 404 dengan detail saran mode
     );
   } finally {
     resetNousAuthForTests();
-  }
-});
-
-test('fetchApinexModels memetakan katalog live APInex (contextWindow, vision, harga, dan filter health)', async () => {
-  const fakeFetch: typeof fetch = async (input) => {
-    const url = typeof input === 'string' ? input : input.toString();
-    if (url.includes('/api/public/models')) {
-      return new Response(
-        JSON.stringify({
-          models: [
-            {
-              id: 'gpt-6.1-sol',
-              provider: 'GPT',
-              name: 'GPT 6.1 Sol',
-              contextWindow: '1M',
-              allowFree: false,
-              supportsVision: true,
-              supportsTools: true,
-              dollarsPer1M: 0.3,
-              outputDollarsPer1M: 0.3,
-              health: 'live',
-            },
-            {
-              id: 'free/gemini-4-hydrogen',
-              provider: 'Free',
-              name: 'Gemini 4 Hydrogen',
-              contextWindow: '200K',
-              allowFree: true,
-              supportsVision: true,
-              supportsTools: true,
-              dollarsPer1M: 0,
-              outputDollarsPer1M: 0,
-              health: 'live',
-            },
-            {
-              id: 'offline/broken-model',
-              provider: 'Other',
-              name: 'Broken',
-              contextWindow: '64K',
-              allowFree: true,
-              supportsVision: false,
-              dollarsPer1M: 0,
-              outputDollarsPer1M: 0,
-              health: 'down',
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }
-    return new Response(JSON.stringify({ data: [] }), { status: 200 });
-  };
-
-  const res = await fetchApinexModels(fakeFetch);
-  assert.equal(res.providerId, 'apinex');
-  assert.equal(res.models.length, 2);
-  assert.equal(res.models[0].id, 'free/gemini-4-hydrogen');
-  assert.equal(res.models[0].isFree, true);
-  assert.equal(res.models[0].contextLength, 200_000);
-  assert.deepEqual(res.models[0].inputModalities, ['text', 'image']);
-  assert.equal(res.models[1].id, 'gpt-6.1-sol');
-  assert.equal(res.models[1].isFree, false);
-  assert.equal(res.models[1].contextLength, 1_000_000);
-  assert.equal(res.models[1].promptPricePerMillion, 0.3);
-});
-
-test('callApinexChat menjalankan Web Search terverifikasi dan menangani HTTP 402 dengan jelas', async () => {
-  const prevKey = process.env.APINEX_API_KEY;
-  process.env.APINEX_API_KEY = 'sk-apx-test-key-123';
-  try {
-    const searchAndChatFetch: typeof fetch = async (input) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url.includes('/v1/tools/web/search')) {
-        return new Response(
-          JSON.stringify({
-            results: {
-              web: [
-                {
-                  title: 'YouTube Creator Update',
-                  url: 'https://blog.youtube/news/creator-update',
-                  snippet: 'Detail pembaruan fitur Shorts terbaru.',
-                },
-              ],
-            },
-          }),
-          { status: 200 }
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          choices: [{ finish_reason: 'stop', message: { content: 'Ringkasan riset Shorts.' } }],
-          usage: { total_tokens: 145 },
-        }),
-        { status: 200 }
-      );
-    };
-
-    const okRes = await callApinexChat(
-      {
-        system: 'sys',
-        messages: [{ role: 'user', content: 'Topik: pembaruan YouTube Shorts' }],
-        schemaId: 'researcher',
-        jsonMode: 'prompt_only',
-        temperature: 0.4,
-        maxTokens: 1024,
-        useSearch: true,
-        timeoutMs: 5000,
-      },
-      'free/gemini-4-hydrogen',
-      searchAndChatFetch
-    );
-    assert.equal(okRes.text, 'Ringkasan riset Shorts.');
-    assert.equal(okRes.sources?.length, 1);
-    assert.equal(okRes.sources?.[0].url, 'https://blog.youtube/news/creator-update');
-
-    const balance402Fetch: typeof fetch = async () =>
-      new Response(JSON.stringify({ error: { message: 'Insufficient balance' } }), { status: 402 });
-
-    await assert.rejects(
-      () =>
-        callApinexChat(
-          {
-            system: 'sys',
-            messages: [{ role: 'user', content: 'hi' }],
-            schemaId: 'orchestrator',
-            jsonMode: 'prompt_only',
-            temperature: null,
-            maxTokens: 256,
-            useSearch: false,
-            timeoutMs: 5000,
-          },
-          'gpt-6.1-sol',
-          balance402Fetch
-        ),
-      (err: unknown) => {
-        assert.ok(err instanceof ProviderCallError);
-        assert.match(err.message, /402/);
-        assert.match(err.message, /Saldo USD APInex/i);
-        return true;
-      }
-    );
-  } finally {
-    if (prevKey === undefined) delete process.env.APINEX_API_KEY;
-    else process.env.APINEX_API_KEY = prevKey;
   }
 });
 

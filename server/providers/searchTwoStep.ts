@@ -24,6 +24,7 @@ export async function runTwoStep(params: {
   baseRequest: LLMRequest;
   primaryModel: string;
   fallbackModels: string[];
+  autoFreeFallbackModel?: string;
   beforeModelCall: () => void;
   nonce?: string;
 }): Promise<TwoStepResult> {
@@ -72,7 +73,8 @@ export async function runTwoStep(params: {
       step1Req,
       primaryModel,
       fallbackModels,
-      beforeModelCall
+      beforeModelCall,
+      params.autoFreeFallbackModel
     );
   } catch (err) {
     if (err instanceof ProviderCallError && err.code === 'output_truncated') {
@@ -120,7 +122,8 @@ export async function runTwoStep(params: {
     step2Req,
     primaryModel,
     fallbackModels,
-    beforeModelCall
+    beforeModelCall,
+    params.autoFreeFallbackModel
   );
 
   const mergedSources = sanitizeSources(

@@ -250,7 +250,7 @@ export function generateAss(
     const start = formatAssTimestamp(cue.startSec);
     const end = formatAssTimestamp(Math.max(cue.endSec, cue.startSec + 0.1));
     const alignTag = `{\\an${assAlignmentForPosition(cue.position)}}`;
-    const escapedText = cue.text.replace(/\r?\n/g, '\\N').trim();
+    const escapedText = cue.text.replace(/[{}]/g, '').replace(/\r?\n/g, '\\N').trim();
     return `Dialogue: 0,${start},${end},Default,,0,0,0,,${alignTag}${escapedText}`;
   });
 

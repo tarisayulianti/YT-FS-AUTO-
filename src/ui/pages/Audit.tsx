@@ -3,24 +3,60 @@ import { Loader2, Plus, ShieldCheck, Trash2, XCircle } from 'lucide-react';
 import { MAX_AUDIT_VIDEOS } from '../../../shared/constants';
 import type { AuditVideoItem } from '../../../shared/agentInputs';
 import type { OrchestratorOutput, PackagingOutput } from '../../../shared/agentSchemas';
-import type { Platform } from '../../../shared/schemas';
+import type { AuditHistoryEntry, Platform } from '../../../shared/schemas';
 import { label } from '../../config/labels';
 import { PROFILE_OPTIONS } from '../../config/presets';
 import { useAgentTask } from '../../state/agentTaskContext';
-import { useStore } from '../../state/store';
+import { firstChannelProfileId, useStore } from '../../state/store';
+import {
+  filterByActiveProfile,
+  formatProfileLabel,
+  matchesActiveProfile,
+} from '../../../shared/profileLabel';
 import { Card } from '../components/Card';
 import { SelectField } from '../components/FormFields';
+import { TechDetails } from '../components/TechDetails';
 import { Tooltip } from '../components/Tooltip';
 import { AgentOutput } from '../renderers/AgentOutput';
+import { auditVerdict, type AuditVerdict } from '../renderers/AuditView';
+
+function verdictTextForEntry(entry: AuditHistoryEntry): string {
+  const out = entry.result.output as
+    | { findings?: unknown; perVideo?: unknown }
+    | null
+    | undefined;
+  if (!out || !Array.isArray(out.findings) || !Array.isArray(out.perVideo)) {
+    return 'hasil tidak bisa dibaca';
+  }
+  const verdict = auditVerdict(out as Parameters<typeof auditVerdict>[0]);
+  return verdict.passed
+    ? 'Lolos (dari ringkasan teks)'
+    : `Belum lolos — ${verdict.seriousCount + verdict.highRiskVideoCount} masalah serius`;
+}
 
 export const Audit: React.FC = () => {
   const { state } = useStore();
+  const [showAllProfiles, setShowAllProfiles] = useState(false);
+  const visibleStyleProfiles = filterByActiveProfile(
+    state.styleProfiles,
+    (sp) => sp.profileLabel,
+    state.activeChannelProfileId,
+    firstChannelProfileId(state)
+  );
   const { tasks, startAuditTask, cancelTask, clearTaskMessages } = useAgentTask();
   const auditTask = tasks.audit;
   const loading = auditTask.status === 'running';
 
   const historyItems = useMemo(() => {
-    return state.history.slice(0, MAX_AUDIT_VIDEOS).map((entry) => {
+    const scopedHistory = showAllProfiles
+      ? state.history
+      : filterByActiveProfile(
+          state.history,
+          (entry) => entry.profileLabel ?? entry.input.profileLabel,
+          state.activeChannelProfileId,
+          firstChannelProfileId(state)
+        );
+    return scopedHistory.slice(0, MAX_AUDIT_VIDEOS).map((entry) => {
       const pkg = entry.run.steps.packaging.result?.output as
         | PackagingOutput
         | undefined;
@@ -37,6 +73,7 @@ export const Audit: React.FC = () => {
 
       return {
         id: entry.id,
+        profileLabel: entry.profileLabel ?? entry.input.profileLabel,
         item: {
           title,
           summary,
@@ -45,7 +82,7 @@ export const Audit: React.FC = () => {
         } satisfies AuditVideoItem,
       };
     });
-  }, [state.history]);
+  }, [state.history, showAllProfiles, state.activeChannelProfileId, state.channelProfiles]);
 
   const [excludedHistoryIds, setExcludedHistoryIds] = useState<string[]>([]);
   const [manualItems, setManualItems] = useState<AuditVideoItem[]>([]);
@@ -63,14 +100,14 @@ export const Audit: React.FC = () => {
   const defaultStyleId =
     isRefVisualActive &&
     state.profile.visualStyle.defaultStyleProfileId &&
-    state.styleProfiles.some((sp) => sp.id === state.profile.visualStyle.defaultStyleProfileId)
+    visibleStyleProfiles.some((sp) => sp.id === state.profile.visualStyle.defaultStyleProfileId)
       ? state.profile.visualStyle.defaultStyleProfileId
       : '';
 
   const [styleProfileId, setStyleProfileId] = useState<string>(defaultStyleId);
 
   const effectiveStyleProfileId =
-    styleProfileId && state.styleProfiles.some((sp) => sp.id === styleProfileId)
+    styleProfileId && visibleStyleProfiles.some((sp) => sp.id === styleProfileId)
       ? styleProfileId
       : '';
 
@@ -154,7 +191,7 @@ export const Audit: React.FC = () => {
     }
 
     const activeStyle = effectiveStyleProfileId
-      ? state.styleProfiles.find((sp) => sp.id === effectiveStyleProfileId)
+      ? visibleStyleProfiles.find((sp) => sp.id === effectiveStyleProfileId)
       : undefined;
 
     await startAuditTask({
@@ -171,33 +208,152 @@ export const Audit: React.FC = () => {
     });
   };
 
+  const lastAuditForActive =
+    state.lastAudit &&
+    matchesActiveProfile(
+      state.lastAudit.profileLabel,
+      state.activeChannelProfileId,
+      firstChannelProfileId(state)
+    )
+      ? state.lastAudit
+      : null;
+
+  const lastAuditVerdict: AuditVerdict | null = useMemo(() => {
+    if (!lastAuditForActive) return null;
+    const out = lastAuditForActive.output as
+      | { findings?: unknown; perVideo?: unknown }
+      | null
+      | undefined;
+    if (!out || !Array.isArray(out.findings) || !Array.isArray(out.perVideo)) {
+      return null;
+    }
+    return auditVerdict(out as Parameters<typeof auditVerdict>[0]);
+  }, [lastAuditForActive]);
+
+  const auditStatusText = !state.lastAudit
+    ? 'Belum diaudit — pilih video di bawah lalu tekan Jalankan Audit.'
+    : !lastAuditForActive
+      ? 'Hasil terakhir milik profil lain, jadi belum ada hasil untuk profil ini.'
+      : lastAuditVerdict === null
+        ? 'Hasil terakhir tidak bisa dibaca — jalankan audit ulang.'
+        : lastAuditVerdict.passed
+          ? 'Sudah diaudit — Lolos (dinilai dari ringkasan teks saja, bukan video sungguhan).'
+          : `Sudah diaudit — Belum lolos (dinilai dari ringkasan teks), ada ${lastAuditVerdict.seriousCount + lastAuditVerdict.highRiskVideoCount} masalah serius yang perlu diperbaiki.`;
+
+  // Riwayat audit profil aktif (terbaru dulu): hasil lama tetap tersimpan
+  // lengkap dengan daftar video yang diaudit + tanggalnya.
+  const auditHistoryForActive = useMemo(
+    () =>
+      (state.auditHistory ?? []).filter((entry) =>
+        matchesActiveProfile(
+          entry.profileLabel,
+          state.activeChannelProfileId,
+          firstChannelProfileId(state)
+        )
+      ),
+    [state.auditHistory, state.activeChannelProfileId, state.channelProfiles]
+  );
+  const latestAuditEntry = auditHistoryForActive[0] ?? null;
+  const olderAuditEntries = auditHistoryForActive.slice(1);
+
   return (
     <div className="space-y-6">
+      <header className="space-y-1">
+        <h1 className="text-lg font-bold text-slate-100">Cek video sebelum tayang</h1>
+        <p className="text-xs leading-relaxed text-slate-400">
+          Periksa kumpulan video sebelum diunggah — apakah polanya terlalu mirip
+          atau ada risiko konten tidak autentik.
+        </p>
+      </header>
+
+      {/* Tab ini buat apa */}
+      <div className="rounded-xl border border-sky-500/30 bg-sky-950/40 px-4 py-3.5 text-xs leading-relaxed text-sky-100">
+        <p className="text-sm font-semibold text-sky-50">Tab ini buat apa?</p>
+        <p className="mt-1">
+          Ngecek video kamu sebelum diunggah — apakah polanya terlalu mirip satu
+          sama lain atau ada risiko konten tidak autentik. Pilih video di bawah,
+          lalu tekan satu tombol: <strong>Jalankan Audit</strong>.
+        </p>
+        <p className="mt-2">
+          <strong>Selesai kalau:</strong> muncul hasil &ldquo;Lolos (dari
+          ringkasan teks)&rdquo; — itu baru penilaian ringkasan teks, bukan
+          video sungguhan; tetap tonton videonya sebelum tayang. Kalau
+          &ldquo;Belum lolos&rdquo;, perbaiki masalah yang disebut di hasil.
+        </p>
+      </div>
+
+      <p role="status" className="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-2.5 text-xs text-slate-300">
+        Status audit: <strong>{auditStatusText}</strong> ({combinedVideos.length} dari maks {MAX_AUDIT_VIDEOS} video dipilih: {includedHistory.length} dari riwayat + {manualItems.length} manual)
+      </p>
+
+      {/* Tombol utama di atas */}
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          disabled={loading || combinedVideos.length === 0}
+          onClick={handleRunAudit}
+          className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60"
+        >
+          {loading ? (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : (
+            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+          )}
+          <span>
+            {loading
+              ? 'Mengaudit Video...'
+              : `Jalankan Audit (${combinedVideos.length} Video)`}
+          </span>
+        </button>
+        {loading && (
+          <button
+            type="button"
+            onClick={() => cancelTask('audit')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-950/80"
+          >
+            <XCircle className="h-4 w-4" aria-hidden="true" />
+            <span>Batalkan</span>
+          </button>
+        )}
+        <span className="text-xs text-slate-400">
+          Diperiksa oleh AI Pemeriksa Kepatuhan.
+        </span>
+      </div>
+
       <Card
-        title={`Sumber Video untuk Audit (${combinedVideos.length}/${MAX_AUDIT_VIDEOS})`}
-        description="Memuat otomatis hingga 10 video terakhir dari Riwayat Studio Video (memakai judul final pilihan & ringkasan Orkestrator), atau tambahkan daftar video manual."
-        tooltip="Audit mengevaluasi pola berulang, variasi hook, dan risiko konten tidak autentik lintas video."
+        title={`Video yang akan dicek (${combinedVideos.length}/${MAX_AUDIT_VIDEOS})`}
+        description="Otomatis memakai sampai 10 video terakhir dari Riwayat Rencana Video, atau tambah video manual di bawah."
+        tooltip="Audit memeriksa apakah pola video terlalu mirip dan apakah ada risiko konten tidak autentik."
       >
         <div className="space-y-5">
+          <label className="flex items-center gap-2 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              checked={showAllProfiles}
+              onChange={(e) => setShowAllProfiles(e.target.checked)}
+              className="h-4 w-4 accent-sky-400"
+            />
+            Tampilkan riwayat semua profil (audit ikut mencampur niche)
+          </label>
           {/* Daftar dari Riwayat */}
           <div className="space-y-2">
             <div className="flex items-center gap-1.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                Dari Riwayat Studio Video ({includedHistory.length}/{historyItems.length} dipilih)
+                Dari Riwayat Rencana Video ({includedHistory.length}/{historyItems.length} dipilih)
               </h3>
               <Tooltip
-                text="Centang video riwayat yang ingin disertakan ke audit batch ini."
+                text="Centang video riwayat yang ingin disertakan ke audit kali ini."
                 label="Panduan Video Riwayat"
               />
             </div>
 
             {historyItems.length === 0 ? (
               <p className="rounded-lg border border-dashed border-slate-800 bg-slate-950/50 p-3 text-xs text-slate-400">
-                Belum ada riwayat run di Studio Video. Anda tetap dapat menempel video secara manual di bawah.
+                Belum ada riwayat run di Rencana Video. Anda tetap dapat menempel video secara manual di bawah.
               </p>
             ) : (
               <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                {historyItems.map(({ id, item }) => {
+                {historyItems.map(({ id, item, profileLabel }) => {
                   const checked = !excludedHistoryIds.includes(id);
                   return (
                     <label
@@ -217,7 +373,8 @@ export const Audit: React.FC = () => {
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <p className="font-semibold text-slate-100">{item.title}</p>
                         <p className="text-slate-400">
-                          {label(item.platform)} · {item.date}
+                          {label(item.platform)} · {item.date} ·{' '}
+                          {formatProfileLabel(profileLabel)}
                         </p>
                         <p className="text-slate-300 line-clamp-2">{item.summary}</p>
                       </div>
@@ -228,6 +385,7 @@ export const Audit: React.FC = () => {
             )}
           </div>
 
+          <TechDetails summary="Tambah video manual / eksternal">
           {/* Tambah Manual */}
           <div className="space-y-3 border-t border-slate-800/80 pt-4">
             <div className="flex items-center gap-1.5">
@@ -317,14 +475,16 @@ export const Audit: React.FC = () => {
               </div>
             )}
           </div>
+          </TechDetails>
 
-          <div className="grid gap-4 md:grid-cols-2 border-t border-slate-800/80 pt-4">
+          <TechDetails summary="Pengaturan lanjutan (opsional)">
+          <div className="grid gap-4 md:grid-cols-2 pt-1">
             <SelectField
               label="Profil Gaya Referensi yang Dibandingkan (Opsional)"
               value={effectiveStyleProfileId}
               options={[
                 { value: '', label: 'Tidak membandingkan profil gaya khusus' },
-                ...state.styleProfiles.map((sp) => ({
+                ...visibleStyleProfiles.map((sp) => ({
                   value: sp.id,
                   label: sp.name,
                 })),
@@ -333,6 +493,7 @@ export const Audit: React.FC = () => {
               tooltip="Jika dipilih, audit juga memeriksa apakah kumpulan video terlalu bergantung pada satu referensi gaya."
             />
           </div>
+          </TechDetails>
 
           {statusMsg && (
             <div
@@ -352,46 +513,86 @@ export const Audit: React.FC = () => {
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-slate-400">
-              Menggunakan agent Kepatuhan (mode audit · {label(complianceConfig.providerId)})
-            </span>
-            <div className="flex flex-wrap items-center gap-2">
-              {loading && (
-                <button
-                  type="button"
-                  onClick={() => cancelTask('audit')}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-950/80"
-                >
-                  <XCircle className="h-4 w-4" aria-hidden="true" />
-                  <span>Batalkan</span>
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={loading || combinedVideos.length === 0}
-                onClick={handleRunAudit}
-                className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60"
-              >
-                {loading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                )}
-                <span>
-                  {loading
-                    ? 'Mengaudit Video...'
-                    : `Jalankan Audit (${combinedVideos.length} Video)`}
-                </span>
-              </button>
-            </div>
-          </div>
         </div>
       </Card>
 
-      {state.lastAudit && (
-        <Card title="Hasil Audit Konten Terakhir">
+      {state.lastAudit &&
+      matchesActiveProfile(
+        state.lastAudit.profileLabel,
+        state.activeChannelProfileId,
+        firstChannelProfileId(state)
+      ) ? (
+        <Card title="Hasil cek terakhir">
+          <p className="mb-2 text-[11px] text-slate-400">
+            Profil: {formatProfileLabel(state.lastAudit.profileLabel)}
+            {latestAuditEntry
+              ? ` · Diaudit: ${latestAuditEntry.createdAt.slice(0, 10)}`
+              : ' · Tanggal audit tidak tercatat (audit lama, sebelum riwayat disimpan)'}
+          </p>
+          {latestAuditEntry ? (
+            <div className="mb-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+              <p className="text-xs font-semibold text-slate-200">
+                Video yang diaudit ({latestAuditEntry.videos.length})
+              </p>
+              <ul className="mt-1.5 space-y-1">
+                {latestAuditEntry.videos.map((video, idx) => (
+                  <li
+                    key={`${video.title}-${idx}`}
+                    className="text-xs text-slate-300"
+                  >
+                    <span className="font-medium text-slate-100">{video.title}</span>
+                    <span className="text-slate-400">
+                      {' '}
+                      · {label(video.platform)} · {video.date}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <p className="mb-3 rounded-lg border border-amber-500/30 bg-amber-950/40 px-3 py-2 text-[11px] text-amber-100">
+              Daftar video yang diaudit tidak tercatat untuk hasil ini (audit
+              lama, sebelum riwayat disimpan).
+            </p>
+          )}
           <AgentOutput result={state.lastAudit} mode="audit" />
+        </Card>
+      ) : state.lastAudit ? (
+        <p className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-xs text-slate-400">
+          Hasil audit terakhir milik profil lain (
+          {formatProfileLabel(state.lastAudit.profileLabel)}), jadi tidak
+          ditampilkan untuk profil aktif.
+        </p>
+      ) : null}
+
+      {olderAuditEntries.length > 0 && (
+        <Card
+          title={`Riwayat audit (${olderAuditEntries.length})`}
+          description="Hasil audit sebelumnya — tidak tertimpa saat audit dijalankan ulang."
+        >
+          <div className="space-y-2">
+            {olderAuditEntries.map((entry) => (
+              <div
+                key={entry.id}
+                className="rounded-xl border border-slate-800 bg-slate-950/70 p-3"
+              >
+                <p className="text-xs text-slate-200">
+                  <span className="font-semibold">{entry.createdAt.slice(0, 10)}</span>
+                  <span className="text-slate-400">
+                    {' '}
+                    · {entry.videos.length} video · {verdictTextForEntry(entry)}
+                  </span>
+                </p>
+                <ul className="mt-1 space-y-0.5">
+                  {entry.videos.map((video, idx) => (
+                    <li key={`${video.title}-${idx}`} className="text-[11px] text-slate-400">
+                      {video.title} · {label(video.platform)} · {video.date}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
         </Card>
       )}
     </div>

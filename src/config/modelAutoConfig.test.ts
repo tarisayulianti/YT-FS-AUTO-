@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ProviderModelsResponse, ProviderStatus } from '../../shared/api';
 import { DEFAULT_GEMINI_MODEL, DEFAULT_MODEL_CONFIGS } from '../state/defaults';
-import { AUTO_CONFIG_TIERS, buildAutoConfigPlan } from './modelAutoConfig';
+import { AUTO_CONFIG_TIERS, buildAutoConfigPlan, buildPresetConfigPlan } from './modelAutoConfig';
 
 const MOCK_ONLY_PROVIDERS: ProviderStatus[] = [
   {
@@ -210,12 +210,12 @@ test('buildAutoConfigPlan falls back gracefully to Mock with explicit warning wh
   assert.ok(plan.warnings.some((w) => w.includes('Simulasi Mock')));
 });
 
-test('buildAutoConfigPlan includes APInex free and paid models when APInex is active', () => {
-  const providersWithApinex: ProviderStatus[] = [
+test('buildAutoConfigPlan includes OpenRouter free and paid models when OpenRouter is active', () => {
+  const providersWithOpenRouter: ProviderStatus[] = [
     ...MOCK_ONLY_PROVIDERS,
     {
-      id: 'apinex',
-      name: 'APInex',
+      id: 'openrouter',
+      name: 'OpenRouter',
       keyDetected: true,
       available: true,
       tested: false,
@@ -224,13 +224,13 @@ test('buildAutoConfigPlan includes APInex free and paid models when APInex is ac
     },
   ];
 
-  const apinexOnlyCatalog = {
-    apinex: {
-      providerId: 'apinex' as const,
+  const openRouterOnlyCatalog = {
+    openrouter: {
+      providerId: 'openrouter' as const,
       fetchedAt: '2026-11-24T00:00:00.000Z',
       models: [
         {
-          id: 'free/deepseek-v4.1-flash',
+          id: 'deepseek/deepseek-v4.1-flash:free',
           name: 'Deepseek V4.1 Flash',
           isFree: true,
           contextLength: 1_000_000,
@@ -240,7 +240,7 @@ test('buildAutoConfigPlan includes APInex free and paid models when APInex is ac
           completionPricePerMillion: 0,
         },
         {
-          id: 'free/qwen-3.8-max',
+          id: 'qwen/qwen-3.8-max:free',
           name: 'Qwen 3.8 MAX',
           isFree: true,
           contextLength: 1_000_000,
@@ -250,7 +250,7 @@ test('buildAutoConfigPlan includes APInex free and paid models when APInex is ac
           completionPricePerMillion: 0,
         },
         {
-          id: 'claude-fable-5.1',
+          id: 'anthropic/claude-fable-5.1',
           name: 'Claude Fable 5.1',
           isFree: false,
           contextLength: 1_000_000,
@@ -260,7 +260,7 @@ test('buildAutoConfigPlan includes APInex free and paid models when APInex is ac
           completionPricePerMillion: 2,
         },
         {
-          id: 'gpt-6-astra',
+          id: 'openai/gpt-6-astra',
           name: 'GPT 6 Astra',
           isFree: false,
           contextLength: 1_000_000,
@@ -276,13 +276,13 @@ test('buildAutoConfigPlan includes APInex free and paid models when APInex is ac
   const maxPlan = buildAutoConfigPlan({
     tier: 'max',
     currentConfigs: DEFAULT_MODEL_CONFIGS,
-    providers: providersWithApinex,
-    catalogs: apinexOnlyCatalog,
+    providers: providersWithOpenRouter,
+    catalogs: openRouterOnlyCatalog,
   });
 
   const maxById = new Map(maxPlan.items.map((i) => [i.agentId, i]));
-  assert.equal(maxById.get('scriptwriter')?.nextConfig.providerId, 'apinex');
-  assert.equal(maxById.get('scriptwriter')?.nextConfig.model, 'claude-fable-5.1');
+  assert.equal(maxById.get('scriptwriter')?.nextConfig.providerId, 'openrouter');
+  assert.equal(maxById.get('scriptwriter')?.nextConfig.model, 'anthropic/claude-fable-5.1');
   assert.equal(maxById.get('researcher')?.nextConfig.useSearch, true);
   assert.notEqual(
     maxById.get('compliance')?.nextConfig.model,
@@ -292,10 +292,10 @@ test('buildAutoConfigPlan includes APInex free and paid models when APInex is ac
   const litePlan = buildAutoConfigPlan({
     tier: 'lite',
     currentConfigs: DEFAULT_MODEL_CONFIGS,
-    providers: providersWithApinex,
-    catalogs: apinexOnlyCatalog,
+    providers: providersWithOpenRouter,
+    catalogs: openRouterOnlyCatalog,
   });
-  assert.ok(litePlan.items.every((i) => i.nextConfig.providerId === 'apinex'));
+  assert.ok(litePlan.items.every((i) => i.nextConfig.providerId === 'openrouter'));
   assert.ok(litePlan.items.every((i) => i.costClass === 'free'));
 });
 
@@ -312,7 +312,7 @@ test('V-01: buildAutoConfigPlan memfilter model yang ditolak modelPolicy server 
       capabilities: { jsonSchema: true, jsonObject: true, search: true, video: false, image: true },
       modelPolicy: {
         restricted: true,
-        explicit: false,
+        explicit: true,
         allowlist: ['meta-llama/llama-3.3-70b:free'],
         allowFreeModels: true,
       },
@@ -424,4 +424,29 @@ test('V-02: AUTO_CONFIG_TIERS dan alasan rekomendasi bebas klaim mutu tak teruku
       }
     }
   }
+});
+
+test('PENYATUAN: label tier Gratis/Seimbang/Pintar dan pratinjau preset memuat TTS+produksi', () => {
+  assert.deepEqual(AUTO_CONFIG_TIERS.map((t) => t.title), ['Gratis', 'Seimbang', 'Pintar']);
+  const current = DEFAULT_MODEL_CONFIGS.map((c) =>
+    c.agentId === 'scriptwriter' ? { ...c, fallbackModels: ['cadangan-x'] } : c
+  );
+  const mockPlan = buildPresetConfigPlan({
+    preset: 'all_mock',
+    currentConfigs: current,
+    currentTtsConfig: { providerId: 'elevenlabs', model: 'eleven_v4', voice: 'v1', format: 'mp3' },
+  });
+  assert.equal(mockPlan.title, 'Semua Mock (Simulasi)');
+  assert.equal(mockPlan.items.length, 8);
+  assert.ok(mockPlan.items.every((i) => i.nextConfig.providerId === 'mock'));
+  assert.ok(mockPlan.extraChanges.some((e) => e.label.includes('TTS') && e.changed));
+  assert.ok(mockPlan.extraChanges.some((e) => e.label.includes('Produksi') && e.changed));
+  assert.equal(mockPlan.nextTtsConfig?.providerId, 'mock');
+  assert.ok(mockPlan.nextProductionConfigs?.every((c) => c.providerId === 'mock'));
+  assert.ok(mockPlan.warnings.some((w) => w.includes('cadangan')));
+
+  const geminiPlan = buildPresetConfigPlan({ preset: 'all_gemini', currentConfigs: current });
+  assert.equal(geminiPlan.title, 'Semua Gemini');
+  assert.ok(geminiPlan.items.every((i) => i.nextConfig.providerId === 'gemini'));
+  assert.ok(geminiPlan.warnings.some((w) => w.includes('Kepatuhan sama dengan Penulis')));
 });

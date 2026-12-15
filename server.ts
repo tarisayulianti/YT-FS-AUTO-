@@ -7,6 +7,7 @@ import type { ApiErrorBody } from './shared/api';
 import { getEnv, isLoopbackHost } from './server/config';
 import { sanitizeErrorMessage } from './server/providers/types';
 import { registerRoutes } from './server/routes';
+import { compressionMiddleware } from './server/compression';
 
 export class MissingDistError extends Error {
   constructor(message: string) {
@@ -17,6 +18,25 @@ export class MissingDistError extends Error {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+export const INDEX_CACHE_CONTROL = 'no-store, no-cache, must-revalidate';
+export const HASHED_ASSET_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+
+const HASHED_ASSET_PATTERN = /-[A-Za-z0-9_-]{8,}\.[^.]+$/;
+
+/**
+ * index.html harus selalu segar agar browser tidak menunjuk chunk build lama.
+ * Asset Vite ber-hash aman di-cache lama karena namanya berubah tiap isi berubah.
+ */
+export function cacheControlForStaticPath(filePath: string): string | undefined {
+  const basename = path.basename(filePath);
+  // sw.js menentukan versi cache service worker: harus selalu segar.
+  if (basename === 'index.html' || basename === 'sw.js') return INDEX_CACHE_CONTROL;
+  if (filePath.split(path.sep).includes('assets') && HASHED_ASSET_PATTERN.test(basename)) {
+    return HASHED_ASSET_CACHE_CONTROL;
+  }
+  return undefined;
+}
 
 const PRODUCTION_CSP = [
   "default-src 'self'",
@@ -74,6 +94,9 @@ export async function createApp(options: { distDir?: string } = {}) {
     next();
   });
 
+  // Kompresi gzip/brotli aset teks + JSON agar tunnel ke HP tidak lemot.
+  app.use(compressionMiddleware());
+
   app.use(express.json({ limit: `${env.bodyLimitMb}mb` }));
 
   // Tangani payload melebihi BODY_LIMIT_MB dengan kode galat 413 payload_too_large
@@ -119,8 +142,16 @@ export async function createApp(options: { distDir?: string } = {}) {
         `Kesalahan mode produksi: berkas "${indexHtmlPath}" tidak ditemukan. Jalankan "npm run build" terlebih dahulu.`
       );
     }
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          const cacheControl = cacheControlForStaticPath(filePath);
+          if (cacheControl) res.setHeader('Cache-Control', cacheControl);
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', INDEX_CACHE_CONTROL);
       res.sendFile(indexHtmlPath);
     });
   }
@@ -166,6 +197,10 @@ if (isMainModule) {
           `Faceless Studio server (${env.isProd ? 'produksi' : 'pengembangan'}) berjalan di http://${env.host}:${env.port}`
         );
       });
+      // Analisis video YouTube: 240 dtk + retry timeout 120 dtk + jeda.
+      // Batas bawaan Node (300 dtk) akan memotongnya di tengah jalan.
+      server.requestTimeout = 660_000;
+      server.headersTimeout = 65_000;
 
       const shutdown = (signal: string) => {
         console.info(`Menerima sinyal ${signal}, menutup server secara anggun...`);

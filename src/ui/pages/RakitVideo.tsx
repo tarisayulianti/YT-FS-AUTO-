@@ -14,6 +14,7 @@ import {
   FileText,
   Film,
   Image as ImageIcon,
+  ImagePlus,
   Layers,
   Loader2,
   Mic,
@@ -52,12 +53,14 @@ import {
   EDL_RENDER_TIERS,
   EDL_TEXT_POSITIONS,
   EDL_TRACKS,
+  attachKeyframeAssetsToEdl,
   defaultAspectRatioForPlatform,
   hasMockTtsInEdl,
   importHistoryToEdl,
   resolveColorGradingFilter,
   resolveTargetRenderDimensions,
   resyncEdlAfterVoiceDurationUpdate,
+  syncEdlAfterGeneratedAudioDuration,
   roundSec,
   selectApplicableKnowledgeBlocks,
   toEdlKnowledgeRefs,
@@ -78,7 +81,9 @@ import {
 } from '../../../shared/edl';
 import {
   applyQcAutoFixToEdl,
-  evaluateFinalQaBlocking,
+  evaluateExportGate,
+  formatElevenLabsMusicLicenseAssetSource,
+  formatOwnMusicLicenseAssetSource,
   runRenderedVideoQc,
   validateRenderedOutput,
   type QcFinding,
@@ -93,18 +98,40 @@ import {
   TTS_TIMESTAMP_ESTIMATE_LABEL,
   computeSentenceTimestamps,
 } from '../../../shared/ttsTimestamps';
-import type { PackagingOutput, ScriptwriterOutput } from '../../../shared/agentSchemas';
+import {
+  isShortFormPlatform,
+  type PackagingOutput,
+  type ScriptwriterOutput,
+} from '../../../shared/agentSchemas';
+import {
+  evaluateNicheValidation,
+  resolveNicheLabel,
+} from '../../../shared/nicheValidationConfig';
 import { generateUploadMetadata } from '../../../shared/uploadMetadata';
 import { evaluateShortsQa } from '../../../shared/shortsQa';
 import { mapPipelineToWorkflowV2, deriveWorkflowAssetPresence } from '../../../shared/workflowV2';
-import { DEFAULT_ELEVENLABS_MODEL, KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
-import { generateTts } from '../../api/client';
+import { hasFinalTitleThumbnailEvidence } from '../../../shared/titleThumbnail';
+import { KNOWLEDGE_STALE_DAYS } from '../../../shared/constants';
+import { generateElevenLabsAudio, generateTts } from '../../api/client';
+import {
+  buildElevenLabsClipAudioRequest,
+  buildElevenLabsDialogueBatchRequests,
+  dialogueSegmentsFromElevenLabsAlignment,
+  resolveElevenLabsAudioConfig,
+  sentenceTimestampsFromElevenLabsAlignment,
+} from '../../../shared/elevenLabsAudioRequest';
 import { label } from '../../config/labels';
 import {
   YOUTUBE_AUDIO_LIBRARY_TRACKS,
+  applyMusicLicenseEvidence,
   formatMusicLicenseAssetSource,
   hasMusicLibraryTracks,
+  loadMusicLicenseEvidence,
+  musicLicenseEvidenceMissingMessage,
+  saveMusicLicenseEvidence,
   selectRotatedMusicTrack,
+  validateMusicLicenseEvidence,
+  type MusicLicenseEvidence,
 } from '../../config/musicLibrary';
 import { decodeAudioDurationSec } from '../../utils/audioDuration';
 import { createSilentWavBlob } from '../../utils/mockTtsAudio';
@@ -124,10 +151,19 @@ import {
   type MediaAssetKind,
   type MediaAssetMeta,
 } from '../../state/assetManager';
-import { DEFAULT_MOCK_MODEL, DEFAULT_TTS_CONFIG } from '../../state/defaults';
-import { useStore } from '../../state/store';
+import {
+  generateAndSaveKeyframe,
+  loadKeyframesForPlan,
+} from '../../state/keyframeGenerator';
+import {
+  DEFAULT_MOCK_MODEL,
+  DEFAULT_TTS_CONFIG,
+} from '../../state/defaults';
+import { firstChannelProfileId, useStore } from '../../state/store';
+import { filterByActiveProfile } from '../../../shared/profileLabel';
 import {
   addClip,
+  clearEdlVoiceSource,
   createEmptyEdl,
   loadTimelineState,
   moveClip,
@@ -136,17 +172,31 @@ import {
   setClipLayer,
   setEdlOutputAspectRatio,
   setEdlTtsAttribution,
+  setEdlVoiceSource,
   trimClip,
   updateClip,
   updateClipDuration,
   updateTrackAudio,
   upsertEdlInTimelineState,
 } from '../../state/timelineEngine';
-import { ActiveChannelSummary } from '../components/ActiveChannelSummary';
+import {
+  ensureProviderStatus,
+  getCachedProviderStatus,
+  subscribeProviderStatusCache,
+} from '../../state/modelPolicyGuard';
+import type { VoiceSource } from '../../../shared/schemas';
+import {
+  resolveVoiceSource,
+  validateElevenLabsVoiceChoice,
+  voiceSourceFallbackNote,
+  voiceSourceLabel,
+} from '../../../shared/voiceSource';
 import { Banner } from '../components/Banner';
 import { Card } from '../components/Card';
+import { SAMPLE_EDL_CLIP, SAMPLE_TOPIC } from '../sampleExamples';
 import { StatusBadge } from '../components/StatusBadge';
 import { WorkflowV2Status } from '../components/WorkflowV2Status';
+import { CastPanel } from '../components/CastPanel';
 
 const TRACK_ORDER: readonly EdlTrack[] = EDL_TRACKS;
 
@@ -310,6 +360,9 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
   });
 
   const [selectedClipId, setSelectedClipId] = useState<string>('');
+  // Baris info channel satu baris di halaman ini (bisa ditutup); detail
+  // lengkapnya tetap di Setup Channel.
+  const [profileLineHidden, setProfileLineHidden] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -318,6 +371,8 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
   const assetUrlsRef = useRef<Record<string, string>>({});
   const [assetsLoading, setAssetsLoading] = useState(false);
+  // Cerminan activeEdl untuk pemuat aset async (refreshProjectAssets).
+  const activeEdlRef = useRef<EdlProject | null>(null);
 
   // Preview playback state
   const [playheadSec, setPlayheadSec] = useState(0);
@@ -335,6 +390,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
   // Tahap 2: TTS generation, music rotation & subtitle preview state
   const [ttsGeneratingClipId, setTtsGeneratingClipId] = useState<string | null>(null);
   const [ttsBatchGenerating, setTtsBatchGenerating] = useState(false);
+  const [planAudioGenerating, setPlanAudioGenerating] = useState(false);
   const [showSubtitlesInPreview, setShowSubtitlesInPreview] = useState(true);
   const [subtitleFormatTab, setSubtitleFormatTab] = useState<'srt' | 'ass'>('srt');
   const [musicRotationIndex, setMusicRotationIndex] = useState(0);
@@ -342,8 +398,38 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     const initial = selectRotatedMusicTrack(YOUTUBE_AUDIO_LIBRARY_TRACKS, { rotationIndex: 0 });
     return initial?.id ?? '';
   });
+  // Bukti lisensi asli per lagu katalog, diisi user dan tersimpan lokal.
+  // ID katalog bawaan (YAL-*) placeholder dan tidak pernah lolos final.
+  const [musicEvidence, setMusicEvidence] = useState<Record<string, MusicLicenseEvidence>>(() =>
+    loadMusicLicenseEvidence()
+  );
+  const [musicEvidenceDraft, setMusicEvidenceDraft] = useState<MusicLicenseEvidence>({
+    youtubeAudioLibraryId: '',
+    libraryUrl: '',
+    downloadedAt: '',
+  });
 
-  // Tahap 3: FFmpeg WASM lazy render, output validation, QC & Export Center state
+  useEffect(() => {
+    const saved = musicEvidence[selectedMusicTrackId];
+    setMusicEvidenceDraft(
+      saved ?? { youtubeAudioLibraryId: '', libraryUrl: '', downloadedAt: '' }
+    );
+    // Hanya sinkron saat lagu terpilih berganti, bukan tiap ketikan draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedMusicTrackId]);
+
+  // Gambar kunci: pasang ke EDL + buat per adegan dari Rakit Video.
+  const [keyframeAttachBusy, setKeyframeAttachBusy] = useState(false);
+  const [keyframeBusyShotNo, setKeyframeBusyShotNo] = useState<number | null>(null);
+  const [keyframeStatus, setKeyframeStatus] = useState<Record<number, string>>({});
+  // Musik sendiri: pernyataan hak milik pengunggah, wajib dicentang sebelum unggah.
+  const [ownMusicAttested, setOwnMusicAttested] = useState(false);
+
+  useEffect(() => {
+    activeEdlRef.current = activeEdl;
+  }, [activeEdl]);
+
+  // Tahap 3: render FFmpeg WASM lazy, validasi output, QC & Export state
   const [renderTier, setRenderTier] = useState<EdlRenderResolutionTier>('720p');
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState<RenderProgressInfo>({
@@ -396,7 +482,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
   }, []);
 
   // Load IndexedDB assets whenever activeEdl.projectId changes
-  const refreshProjectAssets = useCallback(async (projectId: string) => {
+  const refreshProjectAssets = useCallback(async (projectId: string, planTitle?: string) => {
     if (!projectId || typeof indexedDB === 'undefined') {
       if (isMountedRef.current) {
         setProjectAssets([]);
@@ -413,6 +499,24 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       for (const rec of records) {
         metas.push(toAssetMeta(rec));
         nextUrls[rec.id] = createAssetObjectUrl(rec.blob);
+      }
+      // Gambar kunci rencana produksi tersimpan di proyek IndexedDB
+      // 'keyframe-library' (bukan proyek EDL) — gabungkan agar preview,
+      // daftar aset, dan hitung kebutuhan aset ikut melihatnya.
+      const effectivePlanTitle =
+        planTitle ?? activeEdlRef.current?.productionPlan?.title;
+      if (effectivePlanTitle) {
+        try {
+          const keyframes = await loadKeyframesForPlan(effectivePlanTitle);
+          for (const asset of keyframes.values()) {
+            if (metas.some((m) => m.id === asset.id)) continue;
+            metas.push(toAssetMeta(asset));
+            nextUrls[asset.id] = createAssetObjectUrl(asset.blob);
+          }
+        } catch {
+          // Gambar kunci tidak terbaca: EDL tetap jalan, adegan terkait
+          // tampil belum terisi (jujur, bukan diam-diam kosong).
+        }
       }
       for (const oldUrl of Object.values(assetUrlsRef.current)) {
         revokeAssetObjectUrl(oldUrl);
@@ -436,7 +540,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
 
   useEffect(() => {
     if (activeEdl?.projectId) {
-      void refreshProjectAssets(activeEdl.projectId);
+      void refreshProjectAssets(activeEdl.projectId, activeEdl.productionPlan?.title);
     } else {
       setProjectAssets([]);
     }
@@ -450,10 +554,140 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     if (notice) setStatusMessage(notice);
   }, []);
 
-  const handleImportSelectedHistory = () => {
+  /**
+   * Pasang gambar kunci tersimpan (Rencana Video, IndexedDB 'keyframe-library')
+   * ke klip adegan EDL ini. Dipanggil otomatis setelah impor, dan manual
+   * lewat tombol "Pasang Gambar Kunci ke EDL". Tanpa IndexedDB atau tanpa
+   * gambar tersimpan = tidak ada yang dipasang, dilaporkan jujur.
+   */
+  const attachKeyframesToEdl = async (
+    edl: EdlProject,
+    options: { silentWhenNone?: boolean } = {}
+  ): Promise<number> => {
+    const plan = edl.productionPlan;
+    if (!plan) return 0;
+    if (typeof indexedDB === 'undefined') {
+      if (!options.silentWhenNone) {
+        setErrorMessage(
+          'IndexedDB tidak tersedia di browser ini, jadi gambar kunci tidak bisa dibaca/dipasang.'
+        );
+      }
+      return 0;
+    }
+    setKeyframeAttachBusy(true);
+    try {
+      const keyframes = await loadKeyframesForPlan(plan.title);
+      if (keyframes.size === 0) {
+        if (!options.silentWhenNone) {
+          setErrorMessage(
+            'Belum ada gambar kunci tersimpan untuk rencana ini. Buat dulu per adegan di Rencana Video (tab Visual) atau pakai tombol "Buat gambar kunci" pada adegan di bawah.'
+          );
+        }
+        return 0;
+      }
+      const links = [...keyframes.entries()].map(([shotNo, asset]) => ({
+        shotNo,
+        assetId: asset.id,
+        isMock: asset.name.includes('simulasi-mock'),
+      }));
+      const { edl: next, attachedShotNos } = attachKeyframeAssetsToEdl(edl, links);
+      if (attachedShotNos.length === 0) {
+        if (!options.silentWhenNone) {
+          setErrorMessage(
+            'Gambar kunci tersimpan tidak cocok dengan adegan EDL ini (judul rencana mungkin berbeda).'
+          );
+        }
+        return 0;
+      }
+      await refreshProjectAssets(next.projectId, next.productionPlan?.title);
+      commitEdl(
+        next,
+        `Gambar kunci terpasang ke EDL untuk adegan ${attachedShotNos.join(', ')} sebagai gambar diam — bukan video AI bergerak (image-to-video belum ada).`
+      );
+      return attachedShotNos.length;
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? `Gagal memasang gambar kunci: ${err.message}`
+          : 'Gagal memasang gambar kunci.'
+      );
+      return 0;
+    } finally {
+      if (isMountedRef.current) setKeyframeAttachBusy(false);
+    }
+  };
+
+  /**
+   * Buat gambar kunci satu adegan langsung dari Rakit Video (slot Gambar
+   * Kunci Pengaturan Model + foto referensi aktor), simpan ke IndexedDB,
+   * lalu pasang ke klip adegan itu sebagai gambar diam.
+   */
+  const handleGenerateKeyframeForClip = async (clip: EdlClip) => {
+    if (!activeEdl || keyframeBusyShotNo !== null) return;
+    const plan = activeEdl.productionPlan;
+    const shotNo = clip.productionShotNo;
+    if (!plan || !shotNo) return;
+    const shot = plan.shots.find((s) => s.shotNo === shotNo);
+    if (!shot) {
+      setErrorMessage(`Adegan ${shotNo} tidak ditemukan di rencana produksi.`);
+      return;
+    }
+    setErrorMessage(null);
+    setKeyframeBusyShotNo(shotNo);
+    setKeyframeStatus((prev) => ({
+      ...prev,
+      [shotNo]: `Membuat gambar kunci adegan ${shotNo} dengan slot Gambar Kunci Pengaturan Model...`,
+    }));
+    try {
+      const generated = await generateAndSaveKeyframe({
+        plan,
+        shot,
+        productionModelConfigs: state.productionModelConfigs,
+      });
+      const { edl: next } = attachKeyframeAssetsToEdl(activeEdl, [
+        { shotNo, assetId: generated.assetId, isMock: generated.isMock },
+      ]);
+      await refreshProjectAssets(next.projectId, next.productionPlan?.title);
+      commitEdl(
+        next,
+        `Gambar kunci adegan ${shotNo} selesai (${generated.providerId} · ${generated.model}${generated.usedFallbackModel ? ', model cadangan slot' : ''}) dan terpasang ke EDL sebagai gambar diam.` +
+          (generated.isMock ? ' Ini gambar SIMULASI MOCK, bukan hasil model gambar nyata.' : '')
+      );
+      setKeyframeStatus((prev) => ({
+        ...prev,
+        [shotNo]: `Gambar kunci adegan ${shotNo} selesai dan terpasang ke EDL sebagai gambar diam.`,
+      }));
+    } catch (err) {
+      setKeyframeStatus((prev) => ({
+        ...prev,
+        [shotNo]: `Gagal membuat gambar kunci adegan ${shotNo}: ${
+          err instanceof Error ? err.message : 'kesalahan tidak dikenal.'
+        }`,
+      }));
+    } finally {
+      if (isMountedRef.current) setKeyframeBusyShotNo(null);
+    }
+  };
+
+  // Berapa adegan rencana produksi yang sudah punya gambar kunci di EDL.
+  const keyframeCoverage = useMemo(() => {
+    if (!activeEdl?.productionPlan) return null;
+    const shots = activeEdl.productionPlan.shots;
+    const attached = shots.filter((s) => {
+      const clip = activeEdl.clips.find(
+        (c) =>
+          c.productionShotNo === s.shotNo &&
+          (c.track === 'video' || c.track === 'image')
+      );
+      return Boolean(clip?.assetId);
+    }).length;
+    return { total: shots.length, attached };
+  }, [activeEdl]);
+
+  const handleImportSelectedHistory = async () => {
     const entry = state.history.find((h) => h.id === selectedHistoryId);
     if (!entry) {
-      setErrorMessage('Pilih satu entri riwayat Studio Video terlebih dahulu.');
+      setErrorMessage('Pilih satu entri riwayat Rencana Video terlebih dahulu.');
       return;
     }
     try {
@@ -466,11 +700,37 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       setSelectedClipId(imported.clips[0]?.id ?? '');
       commitEdl(
         imported,
-        `Berhasil mengimpor "${imported.title}" menjadi EDL (${imported.clips.length} klip).`
+        imported.productionPlan
+          ? `Berhasil mengimpor "${imported.title}" menjadi EDL dari rencana produksi (${imported.clips.length} klip dialog aktor/SFX/musik/subtitle per adegan). Gambar kunci yang sudah dibuat di Rencana Video dipasang otomatis ke adegan bila tersedia; video hasil = gambar diam per adegan, bukan video AI bergerak (image-to-video belum ada eksekutornya).`
+          : `Berhasil mengimpor "${imported.title}" menjadi EDL (${imported.clips.length} klip).`
       );
+      // Gambar kunci yang sudah dibuat di Studio dipasang otomatis ke adegan.
+      await attachKeyframesToEdl(imported, { silentWhenNone: true });
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Gagal mengimpor entri riwayat ke EDL.');
     }
+  };
+
+  const handleCreateSampleEdl = () => {
+    const sample = addClip(
+      createEmptyEdl({
+        projectId: `edl_contoh_${Date.now()}`,
+        title: `[CONTOH] ${SAMPLE_TOPIC}`,
+        targetPlatform: state.profile.platform,
+        voiceDirection: '',
+        voiceType: state.profile.voiceType,
+        knowledge: state.knowledge,
+        modelConfigs: state.modelConfigs,
+      }),
+      SAMPLE_EDL_CLIP
+    );
+    setIsPlaying(false);
+    setPlayheadSec(0);
+    setSelectedClipId(sample.clips[0]?.id ?? '');
+    commitEdl(
+      sample,
+      'Proyek CONTOH dibuat: 1 klip adegan drama (bukan proyek nyata). Impor riwayat Rencana Video untuk menggantinya dengan proyek asli.'
+    );
   };
 
   const handleCreateBlankEdl = () => {
@@ -497,6 +757,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       setIsPlaying(false);
       setPlayheadSec(0);
       setActiveEdl(savedForHistory);
+      setRenderStale((prev) => prev || Boolean(renderedUrlRef.current));
       setSelectedClipId(savedForHistory.clips[0]?.id ?? '');
       setStatusMessage(`Memuat EDL tersimpan untuk "${savedForHistory.title}".`);
       setErrorMessage(null);
@@ -611,6 +872,94 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
 
   const activeTtsConfig = state.ttsConfig ?? DEFAULT_TTS_CONFIG;
 
+  // Sumber suara episode ini (per proyek EDL, bukan global). Pilihan
+  // eksplisit tersimpan di activeEdl.voiceSource; null = otomatis
+  // (ElevenLabs bila kunci ada, bila tidak suara video generate).
+  const [elevenLabsKeyConfigured, setElevenLabsKeyConfigured] = useState<boolean | null>(
+    () => getCachedProviderStatus()?.elevenLabs?.keyConfigured ?? null
+  );
+  useEffect(() => {
+    const refreshKeyStatus = () => {
+      setElevenLabsKeyConfigured(
+        getCachedProviderStatus()?.elevenLabs?.keyConfigured ?? null
+      );
+    };
+    refreshKeyStatus();
+    return subscribeProviderStatusCache(refreshKeyStatus);
+  }, []);
+  // Voice ID hanya berlaku sebagai Voice ID ElevenLabs bila provider TTS
+  // memang ElevenLabs; suara OpenRouter (mis. Zephyr/alloy) bukan Voice ID.
+  const elevenLabsVoiceIdForResolve =
+    activeTtsConfig.providerId === 'elevenlabs' ? activeTtsConfig.voice : '';
+  const edlVoiceSourceChoice = activeEdl?.voiceSource ?? null;
+  const effectiveVoiceSource = resolveVoiceSource(edlVoiceSourceChoice, {
+    elevenLabsKeyConfigured,
+    elevenLabsVoiceId: elevenLabsVoiceIdForResolve,
+  });
+  const voiceAutoNote =
+    edlVoiceSourceChoice !== null
+      ? null
+      : effectiveVoiceSource === 'elevenlabs'
+        ? 'Otomatis memakai suara ElevenLabs: kunci terdeteksi di server dan Voice ID terisi.'
+        : elevenLabsKeyConfigured === true
+          ? 'Otomatis ke suara video generate: Voice ID ElevenLabs masih kosong di Pengaturan Model.'
+          : voiceSourceFallbackNote({
+              elevenLabsKeyConfigured,
+              elevenLabsVoiceId: elevenLabsVoiceIdForResolve,
+            });
+
+  const handleVoiceSourceChange = (next: VoiceSource | null) => {
+    if (!activeEdl) return;
+    const updated =
+      next === null ? clearEdlVoiceSource(activeEdl) : setEdlVoiceSource(activeEdl, next);
+    commitEdl(
+      updated,
+      next === null
+        ? 'Sumber suara episode dikembalikan ke otomatis.'
+        : `Sumber suara episode diubah ke ${voiceSourceLabel(next)} (tersimpan untuk episode ini saja).`
+    );
+  };
+
+  /**
+   * Gerbang sumber suara sebelum TTS narasi dibuat (item 4). Mock (Simulasi)
+   * selalu lolos — itu placeholder sunyi lokal, bukan suara asli, dan tidak
+   * memanggil jaringan. Bila episode belum mengunci pilihan DAN status kunci
+   * belum diperiksa, jalur TTS lama mengikuti provider Pengaturan Model.
+   * Bila efektif ElevenLabs, kunci dicek segar dari server SEBELUM generate
+   * apa pun; kunci/Voice ID/model kosong ditolak jujur di sini.
+   */
+  const assertNarrationVoiceGate = async (): Promise<void> => {
+    if (!activeEdl) return;
+    if (activeTtsConfig.providerId === 'mock') return;
+    const cachedKey =
+      getCachedProviderStatus()?.elevenLabs?.keyConfigured ?? elevenLabsKeyConfigured;
+    const effective = resolveVoiceSource(edlVoiceSourceChoice, {
+      elevenLabsKeyConfigured: cachedKey,
+      elevenLabsVoiceId: elevenLabsVoiceIdForResolve,
+    });
+    if (effective === 'video') {
+      const locked = edlVoiceSourceChoice !== null || cachedKey !== null;
+      if (!locked) return;
+      throw new Error(
+        'Episode ini memakai suara dari video generate — TTS narasi tidak dibuat di sini. Suara ikut video saat video di-generate (eksekutor image-to-video belum ada). Ubah sumber suara episode ke ElevenLabs untuk membuat narasi di sini.'
+      );
+    }
+    const fresh = await ensureProviderStatus(true);
+    const freshKey = fresh?.elevenLabs?.keyConfigured ?? null;
+    setElevenLabsKeyConfigured(freshKey);
+    if (activeTtsConfig.providerId !== 'elevenlabs') {
+      throw new Error(
+        `Episode ini memakai suara ElevenLabs, tapi provider TTS di Pengaturan Model masih ${label(activeTtsConfig.providerId)}. Ubah provider TTS ke ElevenLabs di Pengaturan Model, atau pilih suara dari video generate.`
+      );
+    }
+    const check = validateElevenLabsVoiceChoice({
+      elevenLabsKeyConfigured: freshKey,
+      voiceId: activeTtsConfig.voice,
+      model: activeTtsConfig.model,
+    });
+    if (!check.ok) throw new Error(check.message);
+  };
+
   const generateAndAttachTtsForClip = async (
     baseEdl: EdlProject,
     clip: EdlClip
@@ -695,7 +1044,12 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
           'Voice ID ElevenLabs belum diisi di Pengaturan Model. Isi Voice ID terlebih dahulu sebelum membuat suara narasi.'
         );
       }
-      const modelId = activeTtsConfig.model.trim() || DEFAULT_ELEVENLABS_MODEL;
+      const modelId = activeTtsConfig.model.trim();
+      if (!modelId) {
+        throw new Error(
+          'Model ElevenLabs belum diatur di Pengaturan Model. Isi model TTS ElevenLabs terlebih dahulu sebelum membuat suara narasi.'
+        );
+      }
       res = await generateTts({
         providerId: 'elevenlabs',
         model: modelId,
@@ -772,6 +1126,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     setStatusMessage(null);
     setTtsGeneratingClipId(clip.id);
     try {
+      await assertNarrationVoiceGate();
       const updated = await generateAndAttachTtsForClip(activeEdl, clip);
       await refreshProjectAssets(activeEdl.projectId);
       const isMock = activeTtsConfig.providerId === 'mock';
@@ -781,7 +1136,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
         isMock
           ? `Audio placeholder [SIMULASI MOCK] berhasil dibuat secara lokal (tanpa jaringan) untuk "${clip.label || clip.id}".`
           : isElevenLabs
-          ? `Suara narasi TTS ElevenLabs berhasil dibuat dengan ${activeTtsConfig.model.trim() || DEFAULT_ELEVENLABS_MODEL} dan disimpan ke IndexedDB untuk "${clip.label || clip.id}".`
+          ? `Suara narasi TTS ElevenLabs berhasil dibuat dengan ${activeTtsConfig.model.trim()} dan disimpan ke IndexedDB untuk "${clip.label || clip.id}".`
           : `Suara narasi TTS berhasil dibuat dengan ${activeTtsConfig.model.trim()} dan disimpan ke IndexedDB untuk "${clip.label || clip.id}".`
       );
     } catch (err) {
@@ -814,6 +1169,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     let generatedCount = 0;
 
     try {
+      await assertNarrationVoiceGate();
       for (const clip of voiceClips) {
         setTtsGeneratingClipId(clip.id);
         workingEdl = await generateAndAttachTtsForClip(workingEdl, clip);
@@ -833,8 +1189,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     } catch (err) {
       if (generatedCount > 0) {
         await refreshProjectAssets(workingEdl.projectId);
-        upsertEdlInTimelineState(workingEdl);
-        setActiveEdl(workingEdl);
+        commitEdl(workingEdl);
       }
       setErrorMessage(
         err instanceof Error
@@ -845,6 +1200,248 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       if (isMountedRef.current) {
         setTtsGeneratingClipId(null);
         setTtsBatchGenerating(false);
+      }
+    }
+  };
+
+  /**
+   * Buat audio ElevenLabs untuk klip EDL hasil productionPlan (dialog aktor,
+   * SFX per adegan, musik) memakai slot dialog/SFX/musik masing-masing dari
+   * Pengaturan Model. Hasil disimpan ke IndexedDB, terpasang sebagai assetId
+   * klip, lalu durasi audio nyata menyinkronkan timeline/EDL (dialog
+   * menggeser klip sesudahnya; SFX/musik menyesuaikan durasinya sendiri).
+   * Alignment dialog dipakai sebagai timestamp subtitle (bukan estimasi).
+   * Klip yang sudah punya aset dilewati.
+   */
+  const handleGeneratePlanAudio = async () => {
+    if (!activeEdl) return;
+    const planClips = activeEdl.clips.filter((c) => c.audioKind && !c.assetId);
+    if (planClips.length === 0) {
+      setErrorMessage(
+        'Tidak ada klip dialog/SFX/musik rencana produksi yang belum punya audio. Impor riwayat beraktor (productionPlan) terlebih dahulu.'
+      );
+      return;
+    }
+
+    // Dialog digenerate GABUNGAN sekali per maks 20 baris (bukan per klip):
+    // urut timeline, satu aset bersama, tiap klip memutar segmennya via
+    // sourceOffsetSec dari alignment. SFX/musik tetap per klip.
+    const dialogueClips = planClips
+      .filter((c) => c.audioKind === 'dialogue')
+      .slice()
+      .sort((a, b) => a.startSec - b.startSec);
+    const otherClips = planClips.filter((c) => c.audioKind !== 'dialogue');
+    const dialogueBatches =
+      dialogueClips.length > 0
+        ? buildElevenLabsDialogueBatchRequests({
+            clips: dialogueClips.map((c) => ({
+              clipId: c.id,
+              text: c.text?.trim() ?? '',
+              voiceId: c.voiceId,
+              // Emosi dialog rencana produksi tersimpan di voiceDirection klip.
+              emotion: c.voiceDirection,
+            })),
+            audioConfig: resolveElevenLabsAudioConfig(
+              state.productionModelConfigs,
+              'dialogue'
+            ),
+            ttsConfig: activeTtsConfig,
+          })
+        : null;
+    if (dialogueBatches && !dialogueBatches.ok) {
+      setErrorMessage(`Audio rencana produksi belum bisa dibuat: ${dialogueBatches.error}`);
+      return;
+    }
+
+    // Pre-check klip SFX/musik sebelum request jaringan pertama.
+    for (const clip of otherClips) {
+      const built = buildElevenLabsClipAudioRequest({
+        kind: clip.audioKind!,
+        text: clip.text?.trim() ?? '',
+        voiceId: clip.voiceId,
+        emotion: clip.voiceDirection,
+        durationSec: clip.durationSec,
+        audioConfig: resolveElevenLabsAudioConfig(state.productionModelConfigs, clip.audioKind!),
+        ttsConfig: activeTtsConfig,
+      });
+      if (!built.ok) {
+        setErrorMessage(`Audio rencana produksi belum bisa dibuat: ${built.error}`);
+        return;
+      }
+    }
+
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setPlanAudioGenerating(true);
+    let workingEdl = activeEdl;
+    let generatedCount = 0;
+    let dialogueWithTimestamps = 0;
+    let fallbackUsedCount = 0;
+    const syncNotes: string[] = [];
+    let dialogueRequestCount = 0;
+    try {
+      // Dialog gabungan: satu request per batch, aset bersama per batch.
+      if (dialogueBatches?.ok) {
+        for (const batch of dialogueBatches.batches) {
+          const batchClips = batch.clipIds
+            .map((id) => dialogueClips.find((c) => c.id === id)!)
+            .filter(Boolean);
+          setTtsGeneratingClipId(batchClips[0]?.id ?? null);
+          const result = await generateElevenLabsAudio(batch.request);
+          dialogueRequestCount += 1;
+          if (!result.audioBase64) {
+            throw new Error('Server tidak mengembalikan audio dialog gabungan.');
+          }
+          if (result.usedFallbackModel || batch.usedFallbackForEmptyModel) {
+            fallbackUsedCount += 1;
+          }
+          const audioBlob = base64ToBlob(result.audioBase64, result.mimeType);
+          const measuredDurationSec = await decodeAudioDurationSec(audioBlob);
+          const segments = dialogueSegmentsFromElevenLabsAlignment(
+            result.alignment ?? result.normalizedAlignment,
+            batchClips.map((c) => ({ clipId: c.id, text: c.text?.trim() ?? '' })),
+            measuredDurationSec
+          );
+          if (!segments) {
+            throw new Error(
+              'Alignment dialog gabungan tidak cocok dengan teks klip, jadi segmen per shot tidak bisa dipasang jujur. Audio tidak dipasang.'
+            );
+          }
+          const saved = await saveAsset({
+            projectId: workingEdl.projectId,
+            clipId: batchClips[0].id,
+            file: audioBlob,
+            name: `elevenlabs-dialogue-batch-${batchClips[0].id}.mp3`,
+            expectedKind: 'audio',
+          });
+          for (const segment of segments) {
+            const clip =
+              workingEdl.clips.find((c) => c.id === segment.clipId) ??
+              batchClips.find((c) => c.id === segment.clipId)!;
+            const alignmentTimestamps = segment.sentenceTimestamps.map((st) => ({
+              ...st,
+              startSec: Math.round((clip.startSec + st.startSec) * 100) / 100,
+              endSec: Math.round((clip.startSec + st.endSec) * 100) / 100,
+            }));
+            if (alignmentTimestamps.length > 0) dialogueWithTimestamps += 1;
+            workingEdl = updateClip(workingEdl, clip.id, {
+              sourceType: 'asset',
+              assetId: saved.id,
+              sourceOffsetSec: segment.sourceOffsetSec,
+              isMockTts: false,
+            });
+            const synced = syncEdlAfterGeneratedAudioDuration(
+              workingEdl,
+              clip.id,
+              segment.durationSec,
+              {
+                sentenceTimestamps:
+                  alignmentTimestamps.length > 0 ? alignmentTimestamps : null,
+              }
+            );
+            workingEdl = synced.edl;
+            syncNotes.push(...synced.notes);
+            generatedCount += 1;
+          }
+        }
+        if (dialogueClips.length > 20) {
+          syncNotes.push(
+            `Dialog ${dialogueClips.length} baris dipecah menjadi ${dialogueRequestCount} request (batas 20 baris per request).`
+          );
+        }
+      }
+      for (const plannedClip of otherClips) {
+        // Ambil klip terkini: sinkronisasi dialog sebelumnya bisa menggeser
+        // posisi/durasi klip ini, request harus memakai nilai terbaru.
+        const clip = workingEdl.clips.find((c) => c.id === plannedClip.id) ?? plannedClip;
+        const built = buildElevenLabsClipAudioRequest({
+          kind: clip.audioKind!,
+          text: clip.text?.trim() ?? '',
+          voiceId: clip.voiceId,
+          emotion: clip.voiceDirection,
+          durationSec: clip.durationSec,
+          audioConfig: resolveElevenLabsAudioConfig(state.productionModelConfigs, clip.audioKind!),
+          ttsConfig: activeTtsConfig,
+        });
+        if (!built.ok) throw new Error(built.error);
+        setTtsGeneratingClipId(clip.id);
+        const result = await generateElevenLabsAudio(built.request);
+        if (!result.audioBase64) {
+          throw new Error(`Server tidak mengembalikan audio untuk "${clip.label || clip.id}".`);
+        }
+        if (result.usedFallbackModel || built.usedFallbackForEmptyModel) fallbackUsedCount += 1;
+        const audioBlob = base64ToBlob(result.audioBase64, result.mimeType);
+        const measuredDurationSec = await decodeAudioDurationSec(audioBlob);
+        const saved = await saveAsset({
+          projectId: workingEdl.projectId,
+          clipId: clip.id,
+          file: audioBlob,
+          name: `elevenlabs-${clip.audioKind}-${clip.id}.mp3`,
+          expectedKind: 'audio',
+        });
+        const alignmentTimestamps =
+          clip.audioKind === 'dialogue'
+            ? sentenceTimestampsFromElevenLabsAlignment(
+                result.alignment ?? result.normalizedAlignment,
+                clip.text?.trim() ?? '',
+                clip.startSec
+              )
+            : null;
+        if (alignmentTimestamps) dialogueWithTimestamps += 1;
+        workingEdl = updateClip(workingEdl, clip.id, {
+          sourceType: 'asset',
+          assetId: saved.id,
+          isMockTts: false,
+          ...(clip.audioKind === 'music'
+            ? {
+                assetSource: formatElevenLabsMusicLicenseAssetSource({
+                  assetId: saved.id,
+                  model: result.model ?? built.model,
+                }),
+              }
+            : {}),
+        });
+        // Durasi nyata menyinkronkan EDL; tidak terukur = tidak digeser,
+        // alasannya masuk catatan status (bukan diam-diam).
+        const synced = syncEdlAfterGeneratedAudioDuration(
+          workingEdl,
+          clip.id,
+          measuredDurationSec,
+          { sentenceTimestamps: alignmentTimestamps }
+        );
+        workingEdl = synced.edl;
+        syncNotes.push(...synced.notes);
+        generatedCount += 1;
+      }
+      await refreshProjectAssets(workingEdl.projectId);
+      commitEdl(
+        workingEdl,
+        `Berhasil membuat ${generatedCount} audio ElevenLabs rencana produksi ke IndexedDB, terpasang ke klip EDL, dan timeline disinkronkan ke durasi audio nyata` +
+          (dialogueRequestCount > 0
+            ? `; dialog ${dialogueClips.length} klip digenerate gabungan dalam ${dialogueRequestCount} request`
+            : '') +
+          (dialogueWithTimestamps > 0
+            ? `; timestamp dialog (${dialogueWithTimestamps} klip) dipakai untuk subtitle`
+            : '') +
+          (fallbackUsedCount > 0
+            ? `; ${fallbackUsedCount} audio dibuat model cadangan slot (model utama kosong/gagal)`
+            : '') +
+          (syncNotes.length > 0 ? `. Catatan sinkronisasi: ${syncNotes.join(' ')}` : '.')
+      );
+    } catch (err) {
+      if (generatedCount > 0) {
+        await refreshProjectAssets(workingEdl.projectId);
+        commitEdl(workingEdl);
+      }
+      setErrorMessage(
+        err instanceof Error
+          ? `Pembuatan audio rencana produksi terhenti (${generatedCount}/${planClips.length} selesai): ${err.message}`
+          : 'Gagal membuat audio rencana produksi.'
+      );
+    } finally {
+      if (isMountedRef.current) {
+        setTtsGeneratingClipId(null);
+        setPlanAudioGenerating(false);
       }
     }
   };
@@ -875,6 +1472,9 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       return;
     }
 
+    const evidence = musicEvidence[track.id];
+    const evidenceOk = validateMusicLicenseEvidence(evidence).ok;
+    const effectiveTrack = applyMusicLicenseEvidence(track, evidence);
     try {
       const targetDuration = Math.max(1, activeEdl.totalDurationSec || 10);
       const nextEdl = addClip(activeEdl, {
@@ -883,7 +1483,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
         durationSec: targetDuration,
         sourceType: 'asset',
         label: `Musik: ${track.title}`,
-        assetSource: formatMusicLicenseAssetSource(track),
+        assetSource: formatMusicLicenseAssetSource(effectiveTrack),
         audio: {
           ...DEFAULT_CLIP_AUDIO,
           volume: 0.35,
@@ -902,10 +1502,108 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       }
       commitEdl(
         nextEdl,
-        `Klip musik "${track.title}" beserta bukti lisensi YouTube Audio Library ditambahkan. Unggah file audio hasil unduhan manual ke IndexedDB.`
+        evidenceOk
+          ? `Klip musik "${track.title}" beserta bukti lisensi asli (ID ${effectiveTrack.youtubeAudioLibraryId}, diunduh ${effectiveTrack.downloadedAt}) ditambahkan. Unggah file audio hasil unduhan manual ke IndexedDB.`
+          : `Klip musik "${track.title}" ditambahkan TANPA bukti lisensi asli (ID katalog masih placeholder). ${musicLicenseEvidenceMissingMessage(evidence)} Unggah file audio hasil unduhan manual ke IndexedDB.`
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Gagal menambahkan klip musik.');
+    }
+  };
+
+  const handleSaveMusicEvidence = () => {
+    const track =
+      YOUTUBE_AUDIO_LIBRARY_TRACKS.find((t) => t.id === selectedMusicTrackId) ??
+      YOUTUBE_AUDIO_LIBRARY_TRACKS[0];
+    if (!track) return;
+    const saved = saveMusicLicenseEvidence(track.id, musicEvidenceDraft);
+    if (!saved.ok) {
+      setErrorMessage(
+        `Bukti lisensi belum bisa disimpan: lengkapi ${saved.missing.join(', ')}.`
+      );
+      return;
+    }
+    setMusicEvidence(saved.all);
+    const effectiveTrack = applyMusicLicenseEvidence(track, saved.all[track.id]);
+    // Klip musik lagu ini yang sudah terpasang ikut diperbarui buktinya,
+    // supaya jalur lolos final tidak mengharuskan pasang ulang klip.
+    if (activeEdl) {
+      let nextEdl = activeEdl;
+      let updatedClips = 0;
+      for (const clip of activeEdl.clips) {
+        if (
+          clip.track === 'music' &&
+          ((clip.assetSource ?? '').includes(track.youtubeAudioLibraryId) ||
+            clip.label === `Musik: ${track.title}`)
+        ) {
+          nextEdl = updateClip(nextEdl, clip.id, {
+            assetSource: formatMusicLicenseAssetSource(effectiveTrack),
+          });
+          updatedClips += 1;
+        }
+      }
+      if (updatedClips > 0) {
+        commitEdl(
+          nextEdl,
+          `Bukti lisensi asli "${track.title}" tersimpan dan diterapkan ke ${updatedClips} klip musik yang sudah terpasang.`
+        );
+        return;
+      }
+    }
+    setErrorMessage(null);
+    setStatusMessage(
+      `Bukti lisensi asli "${track.title}" tersimpan. Pasang musiknya untuk memakai bukti ini.`
+    );
+  };
+
+  /**
+   * Unggah file musik sendiri dari perangkat user (bukan katalog): file
+   * disimpan ke IndexedDB dan langsung dipasang sebagai klip musik
+   * sepanjang video. Wajib ada pernyataan hak milik pengunggah yang
+   * dicentang di UI — pernyataan itu tercatat di assetSource klip sebagai
+   * bukti lisensi (bukan diklaim sebagai musik katalog/ElevenLabs).
+   */
+  const handleUploadOwnMusic = async (file: File | null) => {
+    if (!file || !activeEdl) return;
+    if (!ownMusicAttested) {
+      setErrorMessage(
+        'Centang dulu pernyataan bahwa file musik ini milik kamu sendiri / bebas dipakai sebelum mengunggah.'
+      );
+      return;
+    }
+    try {
+      const saved = await saveAsset({
+        projectId: activeEdl.projectId,
+        file,
+        expectedKind: 'audio',
+      });
+      const targetDuration = Math.max(1, activeEdl.totalDurationSec || 10);
+      const nextEdl = addClip(activeEdl, {
+        track: 'music',
+        startSec: 0,
+        durationSec: targetDuration,
+        sourceType: 'asset',
+        assetId: saved.id,
+        label: `Musik: ${saved.name}`.slice(0, 200),
+        assetSource: formatOwnMusicLicenseAssetSource({ assetId: saved.id }),
+        audio: {
+          ...DEFAULT_CLIP_AUDIO,
+          volume: 0.35,
+          fadeInSec: 0.5,
+          fadeOutSec: 1.0,
+        },
+      });
+      await refreshProjectAssets(activeEdl.projectId);
+      commitEdl(
+        nextEdl,
+        `File musik "${saved.name}" diunggah ke IndexedDB dan dipasang sebagai klip musik sepanjang video (pernyataan hak milik sendiri tercatat di klip).`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? `Gagal mengunggah file musik: ${err.message}`
+          : 'Gagal mengunggah file musik.'
+      );
     }
   };
 
@@ -1381,11 +2079,6 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     | PackagingOutput
     | undefined;
 
-  const finalQaBlock = useMemo(
-    () => evaluateFinalQaBlocking({ qcReport, edl: activeEdl }),
-    [qcReport, activeEdl]
-  );
-
   const shortsQaReport = useMemo(() => {
     if (!activeEdl) return null;
     return evaluateShortsQa({
@@ -1399,6 +2092,36 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     });
   }, [activeEdl, renderedVideo, activeAspectRatio, subtitleCues, linkedScript]);
 
+  const exportGate = useMemo(
+    () =>
+      evaluateExportGate({
+        hasRenderedVideo: Boolean(renderedVideo),
+        renderStale,
+        qcReport,
+        edl: activeEdl,
+        shortsQaStatus: shortsQaReport?.status ?? null,
+        isShortFormTarget: isShortFormPlatform(activeEdl?.targetPlatform),
+        availableAssets: projectAssets,
+      }),
+    [renderedVideo, renderStale, qcReport, activeEdl, shortsQaReport?.status, projectAssets]
+  );
+
+  const scopedAnalyticsEntries = filterByActiveProfile(
+    state.analyticsEntries ?? [],
+    (entry) => entry.profileLabel,
+    state.activeChannelProfileId,
+    firstChannelProfileId(state)
+  );
+  const nicheValidation = useMemo(
+    () =>
+      evaluateNicheValidation(scopedAnalyticsEntries, state.nicheThresholds, {
+        niche: resolveNicheLabel(state.profile),
+        platform: state.profile.platform,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state.analyticsEntries, state.profile, state.activeChannelProfileId, state.nicheThresholds]
+  );
+
   const uploadMetadata = useMemo(() => {
     if (!activeEdl) return null;
     const activeTitle =
@@ -1410,6 +2133,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       edl: activeEdl,
       script: linkedScript,
       packaging: linkedPackaging,
+      voiceSource: activeEdl.voiceSource,
     });
   }, [activeEdl, linkedPackaging, linkedHistoryEntry, linkedScript]);
 
@@ -1418,6 +2142,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     [activeEdl, projectAssets]
   );
 
+  const [copiedMetadataMsg, setCopiedMetadataMsg] = useState<string | null>(null);
   const workflowV2Steps = useMemo(
     () =>
       mapPipelineToWorkflowV2(
@@ -1427,10 +2152,17 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
         Boolean(renderedVideo),
         qcReport?.verdict ?? null,
         {
-          hasFinalTitle: Boolean(linkedHistoryEntry),
+          profileConfigured: state.profileConfigured,
+          hasFinalTitle: hasFinalTitleThumbnailEvidence(linkedHistoryEntry),
           hasMetadata: Boolean(uploadMetadata),
+          hasMetadataReviewed: Boolean(copiedMetadataMsg),
           shortsQaStatus: shortsQaReport?.status ?? null,
-          analyticsCount: state.analyticsEntries?.length ?? 0,
+          isShortsTarget: isShortFormPlatform(activeEdl?.targetPlatform),
+          nicheThresholds: state.nicheThresholds,
+          nicheValidationStatus: nicheValidation.status,
+          nicheValidationDetail: nicheValidation.detail,
+          exportBlockers: renderedVideo ? exportGate.reasons : undefined,
+          analyticsCount: scopedAnalyticsEntries.length,
           hasTtsAssets: workflowAssetPresence.hasTtsAssets,
           hasMediaAssets: workflowAssetPresence.hasMediaAssets,
         }
@@ -1439,6 +2171,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       linkedHistoryEntry,
       state.activeRun,
       state.profile,
+      state.profileConfigured,
       activeEdl,
       renderedVideo,
       qcReport?.verdict,
@@ -1446,10 +2179,12 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       shortsQaReport?.status,
       state.analyticsEntries,
       workflowAssetPresence,
+      copiedMetadataMsg,
+      nicheValidation,
+      exportGate,
     ]
   );
 
-  const [copiedMetadataMsg, setCopiedMetadataMsg] = useState<string | null>(null);
   const handleCopyMetadataBlock = async (labelName: string, content: string) => {
     try {
       await navigator.clipboard.writeText(content);
@@ -1492,11 +2227,23 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
     setStatusMessage(`File EDL JSON (${activeEdl.clips.length} klip) diunduh.`);
   };
 
-  const handleDownloadRenderedVideo = () => {
+  const handleDownloadRenderedVideo = (kind: 'final' | 'draft' = 'final') => {
     if (!renderedVideo) return;
-    downloadBlobFile(renderedVideo.fileName, renderedVideo.blob);
+    if (kind === 'final' && exportGate.finalBlocked) {
+      setErrorMessage(
+        `Export final diblokir: ${exportGate.reasons.join(' ')} Unduh draft berlabel bila hanya untuk peninjauan.`
+      );
+      return;
+    }
+    const fileName =
+      kind === 'draft'
+        ? renderedVideo.fileName.replace(/\.mp4$/i, '-draft.mp4')
+        : renderedVideo.fileName;
+    downloadBlobFile(fileName, renderedVideo.blob);
     setStatusMessage(
-      `File video ${renderedVideo.fileName} (${formatBytes(renderedVideo.blob.size)}) diunduh.`
+      kind === 'draft'
+        ? `File DRAFT ${fileName} (${formatBytes(renderedVideo.blob.size)}) diunduh — bukan final, jangan publikasikan. Alasan final terblokir: ${exportGate.reasons.join(' ') || 'tidak ada'}`
+        : `File video final ${fileName} (${formatBytes(renderedVideo.blob.size)}) diunduh.`
     );
   };
 
@@ -1585,18 +2332,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       const verifiedValidation = validateRenderedOutput(res.probe, activeEdl, res.target);
       const verifiedQc = runRenderedVideoQc(res.probe, activeEdl, res.target, subtitleCues);
 
-      if (!verifiedValidation.ok || verifiedQc.verdict === 'REJECT') {
-        setQcReport(verifiedQc);
-        const rejectReasons = verifiedQc.findings
-          .filter((f) => f.severity === 'high')
-          .map((f) => f.title)
-          .join('; ');
-        setRenderError(
-          `Render ditolak oleh gerbang QC Final (Verdict: REJECT). Alasan: ${rejectReasons || verifiedValidation.errors.join(' ')}`
-        );
-        return;
-      }
-
+      const rejected = !verifiedValidation.ok || verifiedQc.verdict === 'REJECT';
       const objectUrl = createAssetObjectUrl(res.blob);
       renderedUrlRef.current = objectUrl;
       setRenderedVideo({
@@ -1608,11 +2344,21 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
       setQcReport(verifiedQc);
       setRenderStale(false);
       setRenderProgress({ percent: 100, step: 'Render & Quality Control selesai.' });
-      setStatusMessage(
-        `Video ${res.target.width}x${res.target.height} (${res.probe.durationSec.toFixed(
-          1
-        )}s) selesai dirender. Verdict QC: ${verifiedQc.verdict}.`
-      );
+      if (rejected) {
+        const rejectReasons = verifiedQc.findings
+          .filter((f) => f.severity === 'high')
+          .map((f) => f.title)
+          .join('; ');
+        setRenderError(
+          `Render ditolak oleh gerbang QC Final (Verdict: REJECT). Alasan: ${rejectReasons || verifiedValidation.errors.join(' ')} Export final diblokir; draft berlabel tetap boleh diunduh untuk peninjauan.`
+        );
+      } else {
+        setStatusMessage(
+          `Video ${res.target.width}x${res.target.height} (${res.probe.durationSec.toFixed(
+            1
+          )}s) selesai dirender. Verdict QC: ${verifiedQc.verdict}.`
+        );
+      }
     } catch (err) {
       if (!isMountedRef.current) return;
       const errObj = err as {
@@ -1674,15 +2420,223 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
 
   const totalSec = Math.max(activeEdl?.totalDurationSec ?? 0, 1);
 
+  // Panduan 4 langkah (hanya tampilan): status dihitung dari keadaan nyata,
+  // tanpa mengubah logika render/QC/EDL apa pun.
+  const missingMediaClips = useMemo(
+    () =>
+      assetRequirementClips.filter(
+        (c) => (c.track === 'video' || c.track === 'image') && !c.assetId
+      ).length,
+    [assetRequirementClips]
+  );
+  const rakitSteps = useMemo(() => {
+    const step1Done = (activeEdl?.clips.length ?? 0) > 0;
+    const step3Failed = Boolean(renderError) || qcReport?.verdict === 'REJECT';
+    const step3Done = Boolean(renderedVideo) && !step3Failed;
+    const step4Done = Boolean(renderedVideo) && !exportGate.finalBlocked;
+    return [
+      {
+        id: 'langkah-1-aset',
+        no: 1,
+        title: 'Cek Aset & Timeline',
+        done: step1Done,
+        failed: false,
+        note: !activeEdl
+          ? 'Belum ada proyek — impor paket dari Rencana Video atau buat proyek kosong.'
+          : `${activeEdl.clips.length} potongan · ${missingMediaClips} gambar/video masih butuh file.`,
+      },
+      {
+        id: 'langkah-2-preview',
+        no: 2,
+        title: 'Preview',
+        done: step1Done,
+        failed: false,
+        note: !activeEdl
+          ? 'Belum ada proyek — selesaikan Langkah 1 dulu.'
+          : step1Done
+          ? 'Lihat hasil susunan video sebelum dirender.'
+          : 'Selesai setelah Langkah 1.',
+      },
+      {
+        id: 'langkah-3-render',
+        no: 3,
+        title: 'Render & Cek Kualitas',
+        done: step3Done,
+        failed: step3Failed,
+        note: step3Failed
+          ? 'Render/QC gagal — baca alasannya di bawah, perbaiki, lalu render ulang.'
+          : step3Done
+          ? `Video selesai dibuat · hasil cek kualitas: ${qcReport?.verdict ?? 'lolos'}.`
+          : !activeEdl
+          ? 'Belum ada proyek — selesaikan Langkah 1 dulu.'
+          : 'Belum dirender — video dibuat di browser kamu.',
+      },
+      {
+        id: 'langkah-4-export',
+        no: 4,
+        title: 'Export',
+        done: step4Done,
+        failed: false,
+        note: step4Done
+          ? 'Video final siap diunduh.'
+          : renderedVideo
+          ? `Belum bisa export final: ${exportGate.reasons[0] ?? 'cek alasannya di bawah.'}`
+          : !activeEdl
+          ? 'Belum ada proyek — selesaikan Langkah 1 dulu.'
+          : 'Selesai setelah Langkah 3.',
+      },
+    ];
+  }, [activeEdl, missingMediaClips, renderedVideo, renderError, qcReport, exportGate]);
+  const nextRakitStep = rakitSteps.find((s) => !s.done) ?? null;
+  const scrollToRakitStep = (id: string) => {
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  /**
+   * Tombol Export di toolbar: benar-benar mengunduh bila video final sudah
+   * bisa diekspor; bila final terblokir, buka bagian Export agar alasan
+   * blokir + opsi draft terlihat; bila belum ada render, buka langkah Render.
+   */
+  const handleToolbarExport = () => {
+    if (!activeEdl) return;
+    if (renderedVideo && !exportGate.finalBlocked) {
+      handleDownloadRenderedVideo('final');
+      return;
+    }
+    if (renderedVideo) {
+      scrollToRakitStep('langkah-4-export');
+      return;
+    }
+    scrollToRakitStep('langkah-3-render');
+  };
+
   return (
-    <div className="space-y-5">
-      <ActiveChannelSummary currentPlatformOverride={activeEdl?.targetPlatform} />
+    <div data-testid="rakit-editor" className="flex flex-col space-y-5 rounded-2xl border border-slate-800 bg-black p-3 sm:p-4">
+      {/* Toolbar editor: seperti CapCut/Premiere — judul proyek + tombol utama */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
+        <span className="rounded bg-sky-500 px-2 py-1 text-[11px] font-bold tracking-wide text-slate-950">
+          EDITOR VIDEO
+        </span>
+        <span className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-100">
+          {activeEdl ? activeEdl.title : 'Belum ada proyek'}
+        </span>
+        {activeEdl && (
+          <span className="font-mono text-xs tabular-nums text-slate-300">
+            {formatTimecode(activeEdl.totalDurationSec)} · {activeEdl.clips.length} klip
+          </span>
+        )}
+        <button
+          type="button"
+          disabled={!activeEdl}
+          onClick={() => setIsPlaying((v) => !v)}
+          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-800 disabled:opacity-50"
+        >
+          {isPlaying ? '⏸ Jeda' : '▶ Putar'}
+        </button>
+        <button
+          type="button"
+          disabled={!activeEdl}
+          onClick={handleToolbarExport}
+          title={
+            renderedVideo && !exportGate.finalBlocked
+              ? 'Unduh video final (.mp4)'
+              : renderedVideo
+              ? 'Lihat bagian Export (final terblokir, draft tersedia)'
+              : 'Buka langkah Render & cek kualitas'
+          }
+          className="rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+        >
+          Export
+        </button>
+      </div>
+      {!profileLineHidden && (
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+          <span>
+            Channel:{' '}
+            <span className="font-medium text-slate-100">{state.profile.niche}</span>
+            {state.profileConfigured ? '' : ' (standar, belum disimpan)'} ·{' '}
+            {label(state.profile.platform)}
+          </span>
+          <button
+            type="button"
+            onClick={() => dispatch({ type: 'SET_SCREEN', screen: 'setup' })}
+            className="font-medium text-sky-300 underline underline-offset-2"
+          >
+            Ubah di Setup Channel
+          </button>
+          <button
+            type="button"
+            onClick={() => setProfileLineHidden(true)}
+            aria-label="Tutup info channel"
+            className="ml-auto rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+          >
+            Tutup
+          </button>
+        </p>
+      )}
 
       <Banner
         tone="info"
-        title="Rakit Video — Komposisi, Render Browser FFmpeg WASM, QC & Export Center"
-        message="Susun timeline multitrack, kelola aset IndexedDB dan narasi TTS OpenRouter, render video H.264/AAC (9:16, 16:9, 1:1) langsung di browser saat diperlukan, jalankan Quality Control otomatis, lalu unduh paket ekspor Anda."
+        title="Rakit Video — 4 langkah sampai video jadi"
+        message="1) Cek aset & timeline, 2) lihat preview, 3) render & cek kualitas, 4) unduh video. Video dibuat di browser kamu (tanpa perlu API untuk merakitnya). Istilah: EDL = daftar potongan video; QC = cek kualitas otomatis; FFmpeg = mesin pembuat video di browser."
       />
+
+      {/* Panduan langkah 1–4: satu tombol utama per langkah, status jujur */}
+      <nav aria-label="Langkah Rakit Video" className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        {rakitSteps.map((step) => (
+          <button
+            key={step.id}
+            type="button"
+            disabled={!activeEdl && step.no > 1}
+            title={
+              !activeEdl && step.no > 1
+                ? 'Belum ada proyek — selesaikan Langkah 1 dulu (impor paket atau buat proyek kosong).'
+                : undefined
+            }
+            onClick={() => scrollToRakitStep(step.id)}
+            data-testid={`rakit-langkah-${step.no}`}
+            className={`rounded-xl border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+              step.failed
+                ? 'border-rose-500/50 bg-rose-500/10 hover:bg-rose-500/20'
+                : step.done
+                ? 'border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20'
+                : 'border-slate-800 bg-slate-900/90 hover:bg-slate-800/70'
+            }`}
+          >
+            <span className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-100">
+                Langkah {step.no} · {step.title}
+              </span>
+              <span
+                className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  step.failed
+                    ? 'bg-rose-500/20 text-rose-200'
+                    : step.done
+                    ? 'bg-emerald-500/20 text-emerald-200'
+                    : 'bg-slate-700/60 text-slate-300'
+                }`}
+              >
+                {step.failed ? 'Gagal' : step.done ? 'Selesai' : 'Belum'}
+              </span>
+            </span>
+            <span className="mt-1 block text-[11px] leading-relaxed text-slate-400">
+              {step.note}
+            </span>
+          </button>
+        ))}
+      </nav>
+      {nextRakitStep && (
+        <p className="text-xs text-slate-300">
+          Langkah berikutnya:{' '}
+          <button
+            type="button"
+            onClick={() => scrollToRakitStep(nextRakitStep.id)}
+            className="font-semibold text-sky-300 underline underline-offset-2"
+          >
+            Langkah {nextRakitStep.no} · {nextRakitStep.title}
+          </button>
+        </p>
+      )}
 
       {errorMessage && (
         <Banner
@@ -1702,10 +2656,12 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
         />
       )}
 
-      {/* 1. Impor Riwayat ke EDL */}
+      {/* Sumber proyek — Langkah 1, selalu paling atas */}
       <Card
-        title="1. Sumber Proyek & Impor Riwayat ke EDL"
-        description="Pilih hasil paket dari Studio Video untuk dikonversi menjadi Editing Decision List (EDL), atau buat proyek EDL kosong sesuai Profil Channel aktif."
+        id="langkah-1-aset"
+        className="order-1"
+        title="Sumber proyek"
+        description="Pilih paket dari Rencana Video untuk diubah jadi daftar potongan video, atau buat proyek kosong."
         headerAction={
           activeEdl && (
             <span className="text-xs font-mono tabular-nums text-slate-300">
@@ -1715,31 +2671,54 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
         }
       >
         {state.history.length === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-300">
-            <div className="space-y-1">
-              <p className="font-medium text-slate-100">
-                Riwayat paket Studio Video belum tersedia.
-              </p>
-              <p className="text-slate-400">
-                Jalankan pipeline di Studio Video terlebih dahulu untuk mengimpor naskah, shot list, dan arahan suara otomatis ke EDL, atau mulai dari EDL kosong.
-              </p>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-300">
+              <div className="space-y-1">
+                <p className="font-medium text-slate-100">
+                  Riwayat paket Rencana Video belum tersedia.
+                </p>
+                <p className="text-slate-400">
+                  Jalankan pipeline di Rencana Video terlebih dahulu untuk mengimpor naskah, shot list, dan arahan suara otomatis ke EDL, atau mulai dari EDL kosong.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => dispatch({ type: 'SET_SCREEN', screen: 'studio' })}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-100 hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Buka Rencana Video
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateBlankEdl}
+                  className="rounded-lg bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap"
+                >
+                  Buat EDL Kosong
+                </button>
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => dispatch({ type: 'SET_SCREEN', screen: 'studio' })}
-                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-100 hover:bg-slate-800 whitespace-nowrap"
-              >
-                Buka Studio Video
-              </button>
-              <button
-                type="button"
-                onClick={handleCreateBlankEdl}
-                className="rounded-lg bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap"
-              >
-                Buat EDL Kosong
-              </button>
-            </div>
+            {!activeEdl && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-4 space-y-2 text-xs text-slate-200">
+                <p>
+                  <span className="rounded bg-amber-400 px-2 py-0.5 text-[11px] font-bold text-slate-950">CONTOH</span>{' '}
+                  <span className="text-sm font-semibold text-slate-100">Proyek contoh — 1 klip, bukan proyek nyata</span>
+                </p>
+                <p className="leading-relaxed text-slate-300">
+                  {SAMPLE_EDL_CLIP.label} · {SAMPLE_EDL_CLIP.durationSec} detik · track {SAMPLE_EDL_CLIP.track} · {SAMPLE_EDL_CLIP.text}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleCreateSampleEdl}
+                  className="rounded-lg bg-amber-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-200"
+                >
+                  Coba contoh ini
+                </button>
+                <p className="text-[11px] text-slate-400">
+                  Tombol ini membuat proyek berjudul “[CONTOH] {SAMPLE_TOPIC}” berisi 1 klip, supaya tampilan editor bisa dicoba. Impor riwayat Rencana Video untuk menggantinya dengan proyek asli.
+                </p>
+              </div>
+            )}
           </div>
         ) : (
           <div className="flex flex-col gap-3 md:flex-row md:items-end">
@@ -1748,7 +2727,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                 htmlFor="rakit-history-select"
                 className="block text-xs font-medium text-slate-200"
               >
-                Pilih Paket Riwayat Studio Video
+                Pilih Paket Riwayat Rencana Video
               </label>
               <select
                 id="rakit-history-select"
@@ -1788,8 +2767,13 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
         )}
       </Card>
 
-      {/* 2. Asal Konfigurasi Model & Pengetahuan yang Berlaku */}
-      <div className="grid gap-4 lg:grid-cols-2">
+      {/* 2. Asal Konfigurasi Model & Pengetahuan yang Berlaku — dilipat
+          secara default supaya halaman tidak penuh; judul kartu tetap. */}
+      <details data-testid="rakit-detail-teknis" className="order-[9] rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-2">
+        <summary className="cursor-pointer text-xs font-medium text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded">
+          Lihat detail teknis
+        </summary>
+        <div className="mt-3 grid gap-4 lg:grid-cols-2">
         <Card
           title="Provider & Model Terpakai"
           description="Menampilkan provider dan ID model langsung dari hasil run riwayat atau konfigurasi Pengaturan Model Anda (tanpa nilai bawaan hardcoded)."
@@ -1837,7 +2821,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                       {activeTtsConfig.providerId === 'mock'
                         ? '[SIMULASI MOCK] Audio sunyi lokal (tanpa ID model)'
                         : activeTtsConfig.providerId === 'elevenlabs'
-                        ? `${activeTtsConfig.model.trim() || DEFAULT_ELEVENLABS_MODEL} (Voice: ${activeTtsConfig.voice.trim() || 'kosong'})`
+                        ? `${activeTtsConfig.model.trim() || 'belum diatur'} (Voice: ${activeTtsConfig.voice.trim() || 'kosong'})`
                         : activeTtsConfig.model.trim() || 'belum diatur'}
                     </td>
                     <td className="py-2 text-[11px] text-slate-400">{label('model_settings')}</td>
@@ -1887,392 +2871,555 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
             </ul>
           )}
         </Card>
-      </div>
+        </div>
+      </details>
 
       {/* Konten utama EDL hanya muncul setelah ada EDL aktif */}
       {activeEdl ? (
         <>
-          {/* 3. Preview Komposisi Browser + Arahan Voice Track */}
-          <div className="grid gap-4 lg:grid-cols-12">
-            <Card
-              title="2. Preview Komposisi Browser (Tanpa Render)"
-              description={`Kanvas ${label(activeAspectRatio)} · ${activeEdl.title} (${label(activeEdl.targetPlatform)})`}
-              className="lg:col-span-5"
-            >
-              <div className="space-y-3">
-                <div className="relative flex justify-center rounded-lg border border-slate-800 bg-slate-950 p-3">
-                  <canvas
-                    ref={canvasRef}
-                    width={canvasDimensions.width}
-                    height={canvasDimensions.height}
-                    aria-label="Preview komposisi video browser"
-                    className="max-h-[420px] w-auto rounded border border-slate-800 bg-black"
-                  />
-                  {/* Elemen video nyata untuk sinkronisasi frame aset video dari IndexedDB */}
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted={false}
-                    className="sr-only"
-                    aria-label="Pemutar video komposisi sumber"
-                  />
-                  {/* Elemen audio nyata untuk voice, musik, dan SFX dari IndexedDB */}
-                  {activeEdl.clips
-                    .filter(
-                      (c) =>
-                        (c.track === 'voice' || c.track === 'music' || c.track === 'sfx') &&
-                        c.assetId &&
-                        assetUrls[c.assetId]
-                    )
-                    .map((c) => (
-                      <audio
-                        key={c.id}
-                        ref={(el) => {
-                          audioRefs.current[c.id] = el;
-                        }}
-                        src={c.assetId ? assetUrls[c.assetId] : undefined}
-                        preload="auto"
-                      />
-                    ))}
-                </div>
-
-                {/* Kontrol Pemutaran Preview */}
-                <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setIsPlaying((v) => !v)}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap"
-                      >
-                        {isPlaying ? (
-                          <>
-                            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Jeda Preview</span>
-                          </>
-                        ) : (
-                          <>
-                            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Putar Preview</span>
-                          </>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsPlaying(false);
-                          setPlayheadSec(0);
-                        }}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 whitespace-nowrap"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Ke Awal</span>
-                      </button>
-                    </div>
-                    <span className="font-mono text-xs tabular-nums text-slate-300">
-                      {formatTimecode(playheadSec)} / {formatTimecode(activeEdl.totalDurationSec)}
-                    </span>
-                  </div>
-
-                  <div>
-                    <label htmlFor="rakit-playhead-slider" className="sr-only">
-                      Posisi waktu preview
-                    </label>
-                    <input
-                      id="rakit-playhead-slider"
-                      type="range"
-                      min={0}
-                      max={totalSec}
-                      step={0.1}
-                      value={Math.min(playheadSec, totalSec)}
-                      onChange={(e) => {
-                        setIsPlaying(false);
-                        setPlayheadSec(Number.parseFloat(e.target.value) || 0);
+          {/* Editor ala CapCut: aset + pemeran di kiri, preview besar di tengah */}
+          <div className="order-2 grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)]">
+          {/* Preview video — layar utama editor */}
+          <Card
+            id="langkah-2-preview"
+            className="border-2 border-slate-600 bg-black lg:col-start-2 lg:row-start-1"
+            title="Preview video"
+            description={`Preview sebelum render · Kanvas ${label(activeAspectRatio)} · ${activeEdl.title} (${label(activeEdl.targetPlatform)})`}
+          >
+            <div className="space-y-3">
+              <div className="relative flex justify-center rounded-lg border border-slate-800 bg-slate-950 p-3">
+                <canvas
+                  ref={canvasRef}
+                  width={canvasDimensions.width}
+                  height={canvasDimensions.height}
+                  aria-label="Preview komposisi video browser"
+                  className="max-h-[520px] w-auto rounded border border-slate-800 bg-black"
+                />
+                {/* Elemen video nyata untuk sinkronisasi frame aset video dari IndexedDB */}
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted={false}
+                  className="sr-only"
+                  aria-label="Pemutar video komposisi sumber"
+                />
+                {/* Elemen audio nyata untuk voice, musik, dan SFX dari IndexedDB */}
+                {activeEdl.clips
+                  .filter(
+                    (c) =>
+                      (c.track === 'voice' || c.track === 'music' || c.track === 'sfx') &&
+                      c.assetId &&
+                      assetUrls[c.assetId]
+                  )
+                  .map((c) => (
+                    <audio
+                      key={c.id}
+                      ref={(el) => {
+                        audioRefs.current[c.id] = el;
                       }}
-                      className="w-full accent-sky-400"
+                      src={c.assetId ? assetUrls[c.assetId] : undefined}
+                      preload="auto"
                     />
-                  </div>
-
-                  {/* Narasi aktif, subtitle preview toggle & parameter voice */}
-                  <div className="border-t border-slate-800 pt-2 text-xs space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="text-[11px] font-medium text-slate-400">
-                        Narasi Voice Aktif ({formatTimecode(playheadSec)}):
-                      </p>
-                      <label
-                        htmlFor="rakit-show-subtitles"
-                        className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer"
-                      >
-                        <input
-                          id="rakit-show-subtitles"
-                          type="checkbox"
-                          checked={showSubtitlesInPreview}
-                          onChange={(e) => setShowSubtitlesInPreview(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-sky-400"
-                        />
-                        <span>Tampilkan Subtitle di Preview</span>
-                      </label>
-                    </div>
-                    <p className="text-slate-100 leading-relaxed">
-                      {activeVoiceClips[0]?.text?.trim() || 'Tidak ada segmen voice pada posisi ini.'}
-                    </p>
-                    {showSubtitlesInPreview && (
-                      <p className="text-[11px] text-sky-200">
-                        <span className="text-slate-400">Subtitle Aktif: </span>
-                        {activeTextClips[0]?.text?.trim() || 'Tidak ada teks layar pada detik ini.'}
-                      </p>
-                    )}
-                    <p className="text-[11px] text-slate-400">
-                      Arahan Suara (voiceDirection):{' '}
-                      <span className="text-slate-300">
-                        {activeEdl.voiceTrack.direction || 'belum tersedia'}
-                      </span>
-                      {activeEdl.voiceTrack.voiceType
-                        ? ` · Tipe: ${activeEdl.voiceTrack.voiceType}`
-                        : ''}
-                    </p>
-                  </div>
-                </div>
+                  ))}
               </div>
-            </Card>
 
-            {/* 4. Daftar Kebutuhan Aset per Shot (assetSource) + Upload ke IndexedDB + TTS OpenRouter */}
-            <Card
-              title="3. Daftar Kebutuhan Aset per Shot (IndexedDB)"
-              description="Unggah media per shot atau hasilkan suara narasi TTS via OpenRouter sesuai Pengaturan Model. Seluruh media disimpan di IndexedDB browser (bukan localStorage)."
-              headerAction={
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={ttsBatchGenerating || ttsGeneratingClipId !== null}
-                    onClick={() => void handleGenerateAllVoiceTts()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60 whitespace-nowrap"
-                  >
-                    {ttsBatchGenerating ? (
-                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Mic className="h-3 w-3" aria-hidden="true" />
-                    )}
-                    <span>
-                      {ttsBatchGenerating ? 'Membuat TTS...' : 'Buat Semua TTS Narasi'}
-                    </span>
-                  </button>
-                  <span className="text-xs tabular-nums text-slate-400">
-                    {assetsLoading
-                      ? 'Memuat IndexedDB...'
-                      : `${projectAssets.length} aset tersimpan di IndexedDB`}
+              {/* Kontrol Pemutaran Preview */}
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsPlaying((v) => !v)}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 whitespace-nowrap"
+                    >
+                      {isPlaying ? (
+                        <>
+                          <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Jeda Preview</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Putar Preview</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsPlaying(false);
+                        setPlayheadSec(0);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Ke Awal</span>
+                    </button>
+                  </div>
+                  <span className="font-mono text-xs tabular-nums text-slate-300">
+                    {formatTimecode(playheadSec)} / {formatTimecode(activeEdl.totalDurationSec)}
                   </span>
                 </div>
-              }
-              className="lg:col-span-7"
-            >
-              {assetRequirementClips.length === 0 ? (
-                <p className="text-xs text-slate-400">
-                  Belum ada klip visual atau audio di EDL ini. Tambahkan klip melalui editor timeline di bawah.
-                </p>
-              ) : (
-                <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
-                  {assetRequirementClips.map((clip) => {
-                    const assignedAsset = clip.assetId
-                      ? projectAssets.find((a) => a.id === clip.assetId)
-                      : undefined;
-                    const expectedKind = expectedMediaKindForTrack(clip.track);
-                    const acceptAttr =
-                      expectedKind === 'video'
-                        ? 'video/*'
-                        : expectedKind === 'image'
-                        ? 'image/png,image/jpeg,image/webp,image/gif'
-                        : expectedKind === 'audio'
-                        ? 'audio/*'
-                        : 'video/*,image/png,image/jpeg,image/webp,audio/*';
 
-                    return (
-                      <div
-                        key={clip.id}
-                        className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2"
+                <div>
+                  <label htmlFor="rakit-playhead-slider" className="sr-only">
+                    Posisi waktu preview
+                  </label>
+                  <input
+                    id="rakit-playhead-slider"
+                    type="range"
+                    min={0}
+                    max={totalSec}
+                    step={0.1}
+                    value={Math.min(playheadSec, totalSec)}
+                    onChange={(e) => {
+                      setIsPlaying(false);
+                      setPlayheadSec(Number.parseFloat(e.target.value) || 0);
+                    }}
+                    className="w-full accent-sky-400"
+                  />
+                </div>
+
+                {/* Narasi aktif, subtitle preview toggle & parameter voice */}
+                <div className="border-t border-slate-800 pt-2 text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] font-medium text-slate-400">
+                      Narasi Voice Aktif ({formatTimecode(playheadSec)}):
+                    </p>
+                    <label
+                      htmlFor="rakit-show-subtitles"
+                      className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer"
+                    >
+                      <input
+                        id="rakit-show-subtitles"
+                        type="checkbox"
+                        checked={showSubtitlesInPreview}
+                        onChange={(e) => setShowSubtitlesInPreview(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-sky-400"
+                      />
+                      <span>Tampilkan Subtitle di Preview</span>
+                    </label>
+                  </div>
+                  <p className="text-slate-100 leading-relaxed">
+                    {activeVoiceClips[0]?.text?.trim() || 'Tidak ada segmen voice pada posisi ini.'}
+                  </p>
+                  {showSubtitlesInPreview && (
+                    <p className="text-[11px] text-sky-200">
+                      <span className="text-slate-400">Subtitle Aktif: </span>
+                      {activeTextClips[0]?.text?.trim() || 'Tidak ada teks layar pada detik ini.'}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-slate-400">
+                    Arahan Suara (voiceDirection):{' '}
+                    <span className="text-slate-300">
+                      {activeEdl.voiceTrack.direction || 'belum tersedia'}
+                    </span>
+                    {activeEdl.voiceTrack.voiceType
+                      ? ` · Tipe: ${activeEdl.voiceTrack.voiceType}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </Card>
+            <aside className="min-w-0 space-y-4 lg:col-start-1 lg:row-start-1">
+              <CastPanel usedActorIds={activeEdl.productionPlan?.actors.map((a) => a.id) ?? []} />
+              {/* Aset per adegan */}
+              <Card
+                title="Aset per adegan"
+                className=""
+                description="Unggah media per adegan, atau buat suara narasi dari teks. Semua media tersimpan di browser kamu."
+                headerAction={
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeEdl.productionPlan && (
+                      <button
+                        type="button"
+                        data-testid="rakit-pasang-gambar-kunci"
+                        disabled={keyframeAttachBusy || keyframeBusyShotNo !== null}
+                        onClick={() => void attachKeyframesToEdl(activeEdl)}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-60 whitespace-nowrap"
                       >
-                        {(() => {
-                          const isMockClip = Boolean(
-                            clip.isMockTts ||
-                              clip.label?.includes('[SIMULASI MOCK]') ||
-                              assignedAsset?.name.includes('[SIMULASI MOCK]')
-                          );
-                          return (
-                            <div className="flex flex-wrap items-start justify-between gap-2">
-                              <div className="min-w-0 space-y-0.5">
-                                <p className="text-xs font-semibold text-slate-100 flex flex-wrap items-center gap-1.5">
-                                  <span>{clip.label || clip.id}</span>
-                                  {isMockClip && (
-                                    <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                                      [SIMULASI MOCK]
-                                    </span>
-                                  )}
-                                </p>
-                                <p className="text-[11px] text-slate-400 font-mono tabular-nums">
-                                  {label(clip.track)} · {formatTimecode(clip.startSec)} –{' '}
-                                  {formatTimecode(clip.startSec + clip.durationSec)} (
-                                  {clip.durationSec}s)
-                                </p>
+                        <ImagePlus className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          {keyframeAttachBusy ? 'Memasang Gambar Kunci...' : 'Pasang Gambar Kunci ke EDL'}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={ttsBatchGenerating || ttsGeneratingClipId !== null}
+                      onClick={() => void handleGenerateAllVoiceTts()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {ttsBatchGenerating ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Mic className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>
+                        {ttsBatchGenerating ? 'Membuat TTS...' : 'Buat Semua TTS Narasi'}
+                      </span>
+                    </button>
+                    {activeEdl.clips.some((c) => c.audioKind) && (
+                      <button
+                        type="button"
+                        disabled={planAudioGenerating || ttsBatchGenerating || ttsGeneratingClipId !== null}
+                        onClick={() => void handleGeneratePlanAudio()}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {planAudioGenerating ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Music className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span>
+                          {planAudioGenerating
+                            ? 'Membuat Audio Rencana...'
+                            : 'Buat Audio ElevenLabs Rencana Produksi'}
+                        </span>
+                      </button>
+                    )}
+                    <span className="text-xs tabular-nums text-slate-400">
+                      {assetsLoading
+                        ? 'Memuat IndexedDB...'
+                        : `${projectAssets.length} aset tersimpan di IndexedDB`}
+                    </span>
+                  </div>
+                }
+              >
+                <fieldset className="mb-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-200">
+                  <legend className="px-1 font-semibold text-slate-100">Sumber suara episode ini (Pilih 1)</legend>
+                  <div className="space-y-2">
+                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-800 px-3 py-2">
+                      <input
+                        type="radio"
+                        id="rakit-voice-video"
+                        aria-label="Pakai suara dari video generate"
+                        name="rakit-voice-source"
+                        checked={effectiveVoiceSource === 'video'}
+                        onChange={() => handleVoiceSourceChange('video')}
+                        disabled={ttsBatchGenerating || ttsGeneratingClipId !== null}
+                        className="mt-0.5 h-4 w-4 accent-sky-400"
+                      />
+                      <span>
+                        <strong>Pakai suara dari video generate</strong> — suara ikut video
+                        hasil generate (image-to-video). Tidak butuh kunci ElevenLabs.
+                        Catatan: eksekutor image-to-video belum ada, jadi suara ini baru
+                        terwujud saat video di-generate.
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-800 px-3 py-2">
+                      <input
+                        type="radio"
+                        id="rakit-voice-elevenlabs"
+                        aria-label="Pakai suara ElevenLabs"
+                        name="rakit-voice-source"
+                        checked={effectiveVoiceSource === 'elevenlabs'}
+                        onChange={() => handleVoiceSourceChange('elevenlabs')}
+                        disabled={ttsBatchGenerating || ttsGeneratingClipId !== null}
+                        className="mt-0.5 h-4 w-4 accent-sky-400"
+                      />
+                      <span>
+                        <strong>Pakai suara ElevenLabs</strong> — narasi dibuat ElevenLabs
+                        (model + Voice ID dari Pengaturan Model). Butuh ELEVENLABS_API_KEY di
+                        server; kunci &amp; Voice ID dicek sebelum generate.
+                      </span>
+                    </label>
+                  </div>
+                  {voiceAutoNote && (
+                    <p className="mt-2 text-[11px] text-amber-200">{voiceAutoNote}</p>
+                  )}
+                  {edlVoiceSourceChoice !== null && (
+                    <p className="mt-2 text-[11px] text-slate-400">
+                      Pilihan ini tersimpan untuk episode (proyek EDL) ini saja, bukan
+                      setelan global.{' '}
+                      <button
+                        type="button"
+                        onClick={() => handleVoiceSourceChange(null)}
+                        className="font-semibold text-sky-300 underline underline-offset-2"
+                      >
+                        Kembali ke otomatis
+                      </button>
+                    </p>
+                  )}
+                  {elevenLabsKeyConfigured === null && (
+                    <button
+                      type="button"
+                      onClick={() => void ensureProviderStatus(true)}
+                      className="mt-2 rounded-lg border border-slate-600 bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-100 hover:bg-slate-800"
+                    >
+                      Periksa status kunci ElevenLabs
+                    </button>
+                  )}
+                </fieldset>
+                {assetRequirementClips.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    Belum ada klip visual atau audio di EDL ini. Tambahkan klip melalui editor timeline di bawah.
+                  </p>
+                ) : (
+                  <>
+                    {keyframeCoverage && (
+                      <p className="mb-3 rounded-lg border border-sky-500/25 bg-sky-950/20 px-3 py-2 text-[11px] leading-relaxed text-sky-100">
+                        Gambar kunci: {keyframeCoverage.attached} dari {keyframeCoverage.total} adegan terpasang sebagai gambar diam — bukan video AI bergerak (image-to-video belum ada).
+                        {keyframeCoverage.attached < keyframeCoverage.total
+                          ? ' Adegan yang belum punya gambar kunci bisa dibuat dengan tombol "Buat gambar kunci" pada adegannya, atau dipasang sekaligus dari gambar yang sudah dibuat di Rencana Video.'
+                          : ' Semua adegan sudah punya gambar kunci.'}
+                      </p>
+                    )}
+                    <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
+                    {assetRequirementClips.map((clip) => {
+                      const assignedAsset = clip.assetId
+                        ? projectAssets.find((a) => a.id === clip.assetId)
+                        : undefined;
+                      const expectedKind = expectedMediaKindForTrack(clip.track);
+                      const acceptAttr =
+                        expectedKind === 'video'
+                          ? 'video/*'
+                          : expectedKind === 'image'
+                          ? 'image/png,image/jpeg,image/webp,image/gif'
+                          : expectedKind === 'audio'
+                          ? 'audio/*'
+                          : 'video/*,image/png,image/jpeg,image/webp,audio/*';
+
+                      return (
+                        <div
+                          key={clip.id}
+                          className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2"
+                        >
+                          {(() => {
+                            const isMockClip = Boolean(
+                              clip.isMockTts ||
+                                clip.label?.includes('[SIMULASI MOCK]') ||
+                                assignedAsset?.name.includes('[SIMULASI MOCK]')
+                            );
+                            return (
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="min-w-0 space-y-0.5">
+                                  <p className="text-xs font-semibold text-slate-100 flex flex-wrap items-center gap-1.5">
+                                    <span>{clip.label || clip.id}</span>
+                                    {clip.track === 'voice' && (
+                                      <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200">
+                                        {voiceSourceLabel(effectiveVoiceSource)}
+                                      </span>
+                                    )}
+                                    {isMockClip && (
+                                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                                        [SIMULASI MOCK]
+                                      </span>
+                                    )}
+                                  </p>
+                                  <p className="text-[11px] text-slate-400 font-mono tabular-nums">
+                                    {label(clip.track)} · {formatTimecode(clip.startSec)} –{' '}
+                                    {formatTimecode(clip.startSec + clip.durationSec)} (
+                                    {clip.durationSec}s)
+                                  </p>
+                                </div>
+                                <span
+                                  className={`text-[11px] font-medium ${
+                                    assignedAsset
+                                      ? isMockClip
+                                        ? 'text-amber-300'
+                                        : 'text-emerald-300'
+                                      : 'text-amber-300'
+                                  }`}
+                                >
+                                  {assignedAsset
+                                    ? `Terisi: ${assignedAsset.name} (${formatBytes(assignedAsset.sizeBytes)})`
+                                    : 'Aset media belum tersedia'}
+                                </span>
                               </div>
-                              <span
-                                className={`text-[11px] font-medium ${
-                                  assignedAsset
-                                    ? isMockClip
-                                      ? 'text-amber-300'
-                                      : 'text-emerald-300'
-                                    : 'text-amber-300'
-                                }`}
-                              >
-                                {assignedAsset
-                                  ? `Terisi: ${assignedAsset.name} (${formatBytes(assignedAsset.sizeBytes)})`
-                                  : 'Aset media belum tersedia'}
-                              </span>
-                            </div>
-                          );
-                        })()}
+                            );
+                          })()}
 
-                        <p className="text-xs text-slate-300">
-                          <span className="text-slate-400">Kebutuhan aset: </span>
-                          {clip.assetSource ||
-                            (clip.track === 'voice'
-                              ? 'Opsional: unggah rekaman suara/TTS untuk narasi ini'
-                              : 'belum tersedia')}
-                        </p>
+                          <p className="text-xs text-slate-300">
+                            <span className="text-slate-400">Kebutuhan aset: </span>
+                            {clip.assetSource ||
+                              (clip.track === 'voice'
+                                ? 'Opsional: unggah rekaman suara/TTS untuk narasi ini'
+                                : 'belum tersedia')}
+                          </p>
 
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <label
-                            htmlFor={`upload-${clip.id}`}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-800"
-                          >
-                            <Upload className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                            <span>Unggah ke IndexedDB</span>
-                          </label>
-                          <input
-                            id={`upload-${clip.id}`}
-                            type="file"
-                            accept={acceptAttr}
-                            aria-label={`Unggah aset untuk ${clip.label || clip.id}`}
-                            onChange={(e) => {
-                              const file = e.target.files?.[0] ?? null;
-                              void handleUploadAssetForClip(clip, file);
-                              e.target.value = '';
-                            }}
-                            className="sr-only"
-                          />
+                          {clip.productionShotNo != null &&
+                            (clip.track === 'video' || clip.track === 'image') &&
+                            activeEdl.productionPlan && (
+                              <div className="space-y-1.5 rounded-md border border-sky-500/25 bg-sky-950/20 p-2.5">
+                                {clip.assetId ? (
+                                  <p className="text-[11px] text-sky-200">
+                                    Gambar kunci adegan {clip.productionShotNo} terpasang (gambar diam — bukan video AI bergerak).
+                                  </p>
+                                ) : (
+                                  <>
+                                    <p className="text-[11px] text-slate-300">
+                                      Adegan {clip.productionShotNo} belum punya gambar kunci.
+                                    </p>
+                                    <button
+                                      type="button"
+                                      data-testid={`rakit-buat-gambar-kunci-${clip.productionShotNo}`}
+                                      disabled={keyframeBusyShotNo !== null || keyframeAttachBusy}
+                                      onClick={() => void handleGenerateKeyframeForClip(clip)}
+                                      className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                                    >
+                                      <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>
+                                        {keyframeBusyShotNo === clip.productionShotNo
+                                          ? 'Membuat Gambar Kunci...'
+                                          : 'Buat gambar kunci'}
+                                      </span>
+                                    </button>
+                                  </>
+                                )}
+                                {keyframeStatus[clip.productionShotNo] && (
+                                  <p role="status" className="text-[11px] text-amber-200">
+                                    {keyframeStatus[clip.productionShotNo]}
+                                  </p>
+                                )}
+                              </div>
+                            )}
 
-                          {projectAssets.length > 0 && (
-                            <div className="flex items-center gap-1.5">
-                              <label htmlFor={`select-asset-${clip.id}`} className="sr-only">
-                                Pilih aset tersimpan untuk {clip.label || clip.id}
-                              </label>
-                              <select
-                                id={`select-asset-${clip.id}`}
-                                value={clip.assetId ?? ''}
-                                onChange={(e) => handleAssignExistingAsset(clip.id, e.target.value)}
-                                className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                              >
-                                <option value="">-- Pilih aset IndexedDB --</option>
-                                {projectAssets.map((a) => (
-                                  <option key={a.id} value={a.id}>
-                                    {a.name} ({a.kind})
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          )}
-
-                          {clip.track === 'voice' && (
-                            <button
-                              type="button"
-                              disabled={
-                                !clip.text?.trim() ||
-                                ttsBatchGenerating ||
-                                ttsGeneratingClipId === clip.id
-                              }
-                              onClick={() => void handleGenerateClipTts(clip)}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <label
+                              htmlFor={`upload-${clip.id}`}
+                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-800"
                             >
-                              {ttsGeneratingClipId === clip.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-                              )}
-                              <span>
-                                {ttsGeneratingClipId === clip.id
-                                  ? 'Membuat TTS...'
-                                  : 'Buat Suara TTS'}
-                              </span>
-                            </button>
-                          )}
+                              <Upload className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                              <span>Unggah ke IndexedDB</span>
+                            </label>
+                            <input
+                              id={`upload-${clip.id}`}
+                              type="file"
+                              accept={acceptAttr}
+                              aria-label={`Unggah aset untuk ${clip.label || clip.id}`}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0] ?? null;
+                                void handleUploadAssetForClip(clip, file);
+                                e.target.value = '';
+                              }}
+                              className="sr-only"
+                            />
 
-                          {assignedAsset && (
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteStoredAsset(assignedAsset.id)}
-                              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-950/50 px-2 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-900/60"
-                            >
-                              <Trash2 className="h-3 w-3" aria-hidden="true" />
-                              <span>Hapus Aset</span>
-                            </button>
-                          )}
-                        </div>
+                            {projectAssets.length > 0 && (
+                              <div className="flex items-center gap-1.5">
+                                <label htmlFor={`select-asset-${clip.id}`} className="sr-only">
+                                  Pilih aset tersimpan untuk {clip.label || clip.id}
+                                </label>
+                                <select
+                                  id={`select-asset-${clip.id}`}
+                                  value={clip.assetId ?? ''}
+                                  onChange={(e) => handleAssignExistingAsset(clip.id, e.target.value)}
+                                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                                >
+                                  <option value="">-- Pilih aset IndexedDB --</option>
+                                  {projectAssets.map((a) => (
+                                    <option key={a.id} value={a.id}>
+                                      {a.name} ({a.kind})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
 
-                        {(clip.track === 'video' || clip.track === 'image') &&
-                          clip.boundSentenceRange && (
-                            <p className="text-[11px] text-sky-300/90">
-                              Sinkron visual terikat kalimat #{clip.boundSentenceRange.startSentenceIndex + 1}
-                              {clip.boundSentenceRange.endSentenceIndex !==
-                              clip.boundSentenceRange.startSentenceIndex
-                                ? `–#${clip.boundSentenceRange.endSentenceIndex + 1}`
-                                : ''}
-                            </p>
-                          )}
+                            {clip.track === 'voice' && (
+                              <button
+                                type="button"
+                                disabled={
+                                  !clip.text?.trim() ||
+                                  ttsBatchGenerating ||
+                                  ttsGeneratingClipId === clip.id
+                                }
+                                onClick={() => void handleGenerateClipTts(clip)}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                              >
+                                {ttsGeneratingClipId === clip.id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                                )}
+                                <span>
+                                  {ttsGeneratingClipId === clip.id
+                                    ? 'Membuat TTS...'
+                                    : 'Buat Suara TTS'}
+                                </span>
+                              </button>
+                            )}
 
-                        {clip.track === 'voice' && (
-                          <div className="mt-2 rounded-md border border-emerald-500/20 bg-slate-900/80 p-2.5 space-y-1.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="text-[11px] font-semibold text-emerald-200">
-                                Estimasi Timestamp per Kalimat
-                              </span>
-                              <span className="text-[10px] text-slate-400">
-                                {clip.ttsMeasuredDurationSec != null
-                                  ? `Durasi audio terukur: ${clip.ttsMeasuredDurationSec.toFixed(2)}s · ${TTS_TIMESTAMP_ESTIMATE_LABEL}`
-                                  : `Estimasi dari durasi section (${clip.durationSec}s) · ${TTS_TIMESTAMP_ESTIMATE_LABEL}`}
-                              </span>
-                            </div>
-                            {clip.sentenceTimestamps && clip.sentenceTimestamps.length > 0 ? (
-                              <ul className="space-y-1">
-                                {clip.sentenceTimestamps.map((st, stIdx) => (
-                                  <li
-                                    key={`${clip.id}_st_${stIdx}`}
-                                    className="flex items-start gap-2 text-[11px] text-slate-200"
-                                  >
-                                    <span className="shrink-0 font-mono tabular-nums text-emerald-300">
-                                      [{formatTimecode(st.startSec)} – {formatTimecode(st.endSec)}]
-                                    </span>
-                                    <span className="leading-snug">{st.sentence}</span>
-                                  </li>
-                                ))}
-                              </ul>
-                            ) : (
-                              <p className="text-[11px] text-slate-400">
-                                Timestamp per kalimat belum tersedia (menggunakan waktu section).
-                              </p>
+                            {assignedAsset && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteStoredAsset(assignedAsset.id)}
+                                className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-950/50 px-2 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-900/60"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                <span>Hapus Aset</span>
+                              </button>
                             )}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </Card>
+
+                          {(clip.track === 'video' || clip.track === 'image') &&
+                            clip.boundSentenceRange && (
+                              <p className="text-[11px] text-sky-300/90">
+                                Sinkron visual terikat kalimat #{clip.boundSentenceRange.startSentenceIndex + 1}
+                                {clip.boundSentenceRange.endSentenceIndex !==
+                                clip.boundSentenceRange.startSentenceIndex
+                                  ? `–#${clip.boundSentenceRange.endSentenceIndex + 1}`
+                                  : ''}
+                              </p>
+                            )}
+
+                          {clip.track === 'voice' && (
+                            <div className="mt-2 rounded-md border border-emerald-500/20 bg-slate-900/80 p-2.5 space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-emerald-200">
+                                  Estimasi Timestamp per Kalimat
+                                </span>
+                                <span className="text-[10px] text-slate-400">
+                                  {clip.ttsMeasuredDurationSec != null
+                                    ? `Durasi audio terukur: ${clip.ttsMeasuredDurationSec.toFixed(2)}s · ${TTS_TIMESTAMP_ESTIMATE_LABEL}`
+                                    : `Estimasi dari durasi section (${clip.durationSec}s) · ${TTS_TIMESTAMP_ESTIMATE_LABEL}`}
+                                </span>
+                              </div>
+                              <details data-testid="rakit-kalimat-detail">
+                                <summary className="cursor-pointer text-[11px] text-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded">
+                                  Lihat kalimat &amp; waktunya
+                                </summary>
+                                <div className="mt-1.5">
+                              {clip.sentenceTimestamps && clip.sentenceTimestamps.length > 0 ? (
+                                <ul className="space-y-1">
+                                  {clip.sentenceTimestamps.map((st, stIdx) => (
+                                    <li
+                                      key={`${clip.id}_st_${stIdx}`}
+                                      className="flex items-start gap-2 text-[11px] text-slate-200"
+                                    >
+                                      <span className="shrink-0 font-mono tabular-nums text-emerald-300">
+                                        [{formatTimecode(st.startSec)} – {formatTimecode(st.endSec)}]
+                                      </span>
+                                      <span className="leading-snug">{st.sentence}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : (
+                                <p className="text-[11px] text-slate-400">
+                                  Timestamp per kalimat belum tersedia (menggunakan waktu section).
+                                </p>
+                              )}
+                                </div>
+                              </details>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    </div>
+                  </>
+                )}
+              </Card>
+            </aside>
           </div>
 
-          {/* 5. Timeline Multitrack Sederhana */}
+          {/* Timeline */}
           <Card
-            title="4. Timeline Multitrack EDL"
-            description="Klik klip untuk mengedit waktu mulai (pindah), durasi/trim, layer, isi teks, atau hapus klip. Semua perubahan divalidasi ulang dengan Zod."
+            title="Timeline"
+            className="order-3 border-slate-700 bg-black"
+            description="Klik klip untuk pindah, potong, atur durasi, atau hapus. Semua perubahan dicek ulang otomatis."
           >
             <div className="space-y-4">
               {/* Visual Multitrack Lanes */}
@@ -2301,6 +3448,11 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                         <div className="w-32 shrink-0 flex items-center gap-1.5 text-xs font-medium text-slate-300">
                           <Icon className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
                           <span className="truncate">{label(track)}</span>
+                          {track === 'voice' && (
+                            <span className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200">
+                              {voiceSourceLabel(effectiveVoiceSource)}
+                            </span>
+                          )}
                         </div>
                         <div className="relative flex-1 h-10 rounded border border-slate-800/80 bg-slate-900/60 overflow-hidden">
                           {/* Playhead line */}
@@ -2357,7 +3509,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
                     <Sliders className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                    <span>Level Audio Per Track (Mixer Preview)</span>
+                    <span>Level audio per track</span>
                   </h3>
                   <span className="text-[11px] text-slate-400">
                     Disimpan langsung pada skema EDL &amp; diterapkan saat putar preview.
@@ -2422,7 +3574,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
                       <Music className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-                      <span>Katalog Musik YouTube Audio Library (Rotasi &amp; Bukti Lisensi)</span>
+                      <span>Katalog Musik YouTube Audio Library</span>
                     </div>
                     <span className="text-[11px] text-slate-300">
                       {(() => {
@@ -2443,7 +3595,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
 
                   {!hasMusicLibraryTracks() ? (
                     <p className="text-[11px] text-amber-300">
-                      Lagu YouTube Audio Library belum tersedia. Tambahkan daftar lagu beserta ID/URL &amp; tanggal unduh di src/config/musicLibrary.ts.
+                      Katalog musik kosong. Unggah file musik sendiri pada panel di bawah ini — tidak perlu mengubah file kode apa pun. Atau unduh lagu dari YouTube Audio Library, lalu unggah filenya di sini.
                     </p>
                   ) : (
                     <div className="space-y-2">
@@ -2481,16 +3633,141 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                         const previewTrack =
                           YOUTUBE_AUDIO_LIBRARY_TRACKS.find((t) => t.id === selectedMusicTrackId) ??
                           YOUTUBE_AUDIO_LIBRARY_TRACKS[0];
-                        return previewTrack ? (
-                          <p className="text-[11px] text-slate-400">
-                            Bukti lisensi tercatat: <span className="text-slate-200">{previewTrack.licenseLabel}</span> · ID:{' '}
-                            <span className="font-mono text-slate-200">{previewTrack.youtubeAudioLibraryId}</span> · Diunduh:{' '}
-                            <span className="font-mono text-slate-200">{previewTrack.downloadedAt}</span>. Unduh file audio secara manual dari YouTube Audio Library lalu unggah sebagai aset di bagian atas.
-                          </p>
-                        ) : null;
+                        if (!previewTrack) return null;
+                        const savedEvidence = musicEvidence[previewTrack.id];
+                        const evidenceOk = validateMusicLicenseEvidence(savedEvidence).ok;
+                        return (
+                          <div className="space-y-2">
+                            <p className="text-[11px] text-slate-400">
+                              {evidenceOk && savedEvidence ? (
+                                <>
+                                  Bukti lisensi asli tercatat: <span className="text-slate-200">{previewTrack.licenseLabel}</span> · ID:{' '}
+                                  <span className="font-mono text-slate-200">{savedEvidence.youtubeAudioLibraryId}</span> · Diunduh:{' '}
+                                  <span className="font-mono text-slate-200">{savedEvidence.downloadedAt}</span>.
+                                </>
+                              ) : (
+                                <>
+                                  Bukti lisensi asli belum lengkap — ID katalog{' '}
+                                  <span className="font-mono text-amber-200">{previewTrack.youtubeAudioLibraryId}</span>{' '}
+                                  hanya placeholder dan export final akan terblokir. Unduh lagu dari YouTube Audio Library, lalu isi ID lagu asli, URL, dan tanggal unduhnya di bawah.
+                                </>
+                              )}{' '}
+                              Unduh file audio secara manual dari YouTube Audio Library lalu unggah sebagai aset di bagian atas.
+                            </p>
+                            <div className="grid gap-2 sm:grid-cols-3">
+                              <div className="space-y-1">
+                                <label htmlFor="music-evidence-id" className="block text-[11px] text-slate-300">
+                                  ID lagu asli
+                                </label>
+                                <input
+                                  id="music-evidence-id"
+                                  type="text"
+                                  value={musicEvidenceDraft.youtubeAudioLibraryId}
+                                  onChange={(e) =>
+                                    setMusicEvidenceDraft((d) => ({ ...d, youtubeAudioLibraryId: e.target.value }))
+                                  }
+                                  placeholder="ID dari YouTube Audio Library"
+                                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <label htmlFor="music-evidence-url" className="block text-[11px] text-slate-300">
+                                  URL lagu/sumber
+                                </label>
+                                <input
+                                  id="music-evidence-url"
+                                  type="url"
+                                  value={musicEvidenceDraft.libraryUrl}
+                                  onChange={(e) =>
+                                    setMusicEvidenceDraft((d) => ({ ...d, libraryUrl: e.target.value }))
+                                  }
+                                  placeholder="https://studio.youtube.com/audiolibrary"
+                                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <label htmlFor="music-evidence-date" className="block text-[11px] text-slate-300">
+                                  Tanggal unduh asli
+                                </label>
+                                <input
+                                  id="music-evidence-date"
+                                  type="date"
+                                  value={musicEvidenceDraft.downloadedAt}
+                                  onChange={(e) =>
+                                    setMusicEvidenceDraft((d) => ({ ...d, downloadedAt: e.target.value }))
+                                  }
+                                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                                />
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={handleSaveMusicEvidence}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/25"
+                            >
+                              Simpan Bukti Lisensi Asli
+                            </button>
+                          </div>
+                        );
                       })()}
                     </div>
                   )}
+                  {/* Unggah file musik sendiri — jalan di UI, tanpa ubah file kode */}
+                  <div className="mt-2.5 rounded-lg border border-slate-700 bg-slate-950/60 p-3 space-y-2">
+                    <p className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
+                      <Upload className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                      <span>Unggah file musik sendiri</span>
+                    </p>
+                    <p className="text-[11px] leading-relaxed text-slate-400">
+                      Tidak perlu mengubah file kode apa pun. Pilih file audio dari perangkatmu — file langsung disimpan ke IndexedDB dan dipasang sebagai klip musik sepanjang video. Katalog di atas hanya daftar referensi (tidak ada file audionya); file musik harus selalu diunggah sendiri, dari katalog maupun dari koleksimu.
+                    </p>
+                    <label
+                      htmlFor="own-music-attestation"
+                      className="flex cursor-pointer items-start gap-2 text-[11px] text-slate-200"
+                    >
+                      <input
+                        id="own-music-attestation"
+                        type="checkbox"
+                        checked={ownMusicAttested}
+                        onChange={(e) => setOwnMusicAttested(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-700 bg-slate-900 text-sky-500 focus:ring-sky-500"
+                      />
+                      <span>
+                        Saya menyatakan file musik ini milik saya sendiri / bebas dipakai, dan saya bertanggung jawab atas haknya. Pernyataan ini tercatat di klip musik sebagai bukti lisensi.
+                      </span>
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        htmlFor="upload-own-music"
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold ${
+                          ownMusicAttested
+                            ? 'border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                            : 'border-slate-700 bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Pilih file musik (MP3/WAV/OGG/M4A)</span>
+                      </label>
+                      <input
+                        id="upload-own-music"
+                        type="file"
+                        accept="audio/*"
+                        aria-label="Unggah file musik sendiri"
+                        disabled={!ownMusicAttested}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] ?? null;
+                          void handleUploadOwnMusic(file);
+                          e.target.value = '';
+                        }}
+                        className="sr-only"
+                      />
+                      {!ownMusicAttested && (
+                        <span className="text-[11px] text-slate-400">
+                          Centang pernyataan di atas dulu untuk mengunggah.
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -2500,7 +3777,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                 <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 space-y-3">
                   <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-1.5">
                     <Scissors className="h-4 w-4 text-sky-400" aria-hidden="true" />
-                    <span>Edit Klip Terpilih (Pindah, Trim, Durasi, Layer)</span>
+                    <span>Edit klip terpilih</span>
                   </h3>
 
                   {!selectedClip ? (
@@ -3176,7 +4453,7 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                 >
                   <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-1.5">
                     <Plus className="h-4 w-4 text-sky-400" aria-hidden="true" />
-                    <span>Tambah Klip Baru ke Timeline</span>
+                    <span>Tambah klip baru</span>
                   </h3>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -3317,10 +4594,11 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
             </div>
           </Card>
 
-          {/* 6. Subtitle SRT & ASS */}
+          {/* Subtitle */}
           <Card
-            title="5. Subtitle (SRT & ASS)"
-            description="Subtitle dihasilkan dari estimasi timestamp per kalimat pada klip voice (bila tersedia) atau fallback ke waktu section naskah pada track teks EDL."
+            title="Subtitle"
+            className="order-4"
+            description="Subtitle dibuat dari waktu per kalimat pada klip suara, atau dari waktu adegan pada teks layar."
             headerAction={
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -3379,17 +4657,24 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                     </button>
                   </div>
                 </div>
-                <pre className="max-h-48 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
-                  {subtitleFormatTab === 'srt' ? srtContent : assContent}
-                </pre>
+                <details data-testid="rakit-subtitle-preview">
+                  <summary className="cursor-pointer text-[11px] font-medium text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded">
+                    Lihat isi subtitle
+                  </summary>
+                  <pre className="mt-2 max-h-48 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
+                    {subtitleFormatTab === 'srt' ? srtContent : assContent}
+                  </pre>
+                </details>
               </div>
             )}
           </Card>
 
-          {/* 6. Render Video Browser (FFmpeg WASM) & Quality Control Otomatis */}
+          {/* Render & cek kualitas */}
           <Card
-            title="6. Render Video Browser (FFmpeg WASM) & Quality Control Otomatis"
-            description="FFmpeg WASM hanya dimuat saat Anda memulai render (lazy-load). Output MP4 (H.264/AAC) divalidasi dan diperiksa otomatis oleh Quality Control sebelum siap diunduh."
+            id="langkah-3-render"
+            className="order-5"
+            title="Render & cek kualitas"
+            description="Buat video MP4 di browser, lalu cek kualitas otomatis sebelum bisa diunduh. Mesin render hanya dimuat saat kamu mulai render."
             headerAction={
               <div className="flex flex-wrap items-center gap-2">
                 {isRendering ? (
@@ -3696,10 +4981,12 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
             </div>
           </Card>
 
-          {/* 7. Export Center */}
+          {/* Export */}
           <Card
-            title="7. Export Center"
-            description="Unduh paket produksi akhir: video MP4 tervalidasi, file subtitle SRT/ASS, dan EDL JSON. Setiap format menampilkan status ketersediaan yang jujur."
+            id="langkah-4-export"
+            className="order-6"
+            title="Export"
+            description="Unduh hasil akhir: video MP4, subtitle, dan daftar potongan video. Tiap file menunjukkan jelas sudah siap atau belum."
           >
             {hasMockTtsInEdl(activeEdl) && (
               <div
@@ -3729,23 +5016,34 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                   </div>
                   <p className="text-[11px] text-slate-400">
                     {renderedVideo
-                      ? `Tersedia: ${renderedVideo.target.width}x${renderedVideo.target.height} (${formatBytes(
-                          renderedVideo.blob.size
-                        )})${hasMockTtsInEdl(activeEdl) ? ' · Audio: [SIMULASI MOCK] (bukan suara asli)' : ''}${renderStale ? ' · EDL berubah, disarankan render ulang' : ''}`
+                      ? exportGate.finalBlocked
+                        ? `Render tersedia (${formatBytes(renderedVideo.blob.size)}), tetapi export FINAL diblokir: ${exportGate.reasons.join(' ')} Draft berlabel boleh diunduh untuk peninjauan.`
+                        : `Final tersedia: ${renderedVideo.target.width}x${renderedVideo.target.height} (${formatBytes(renderedVideo.blob.size)})`
                       : renderError
                       ? 'belum tersedia (render terakhir gagal/ditolak validasi)'
                       : 'belum tersedia — jalankan Render Video (MP4) di atas'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={!renderedVideo || qcReport?.verdict === 'REJECT'}
-                  onClick={handleDownloadRenderedVideo}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-45"
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Unduh Video (.mp4)</span>
-                </button>
+                <div className="flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!renderedVideo || exportGate.finalBlocked}
+                    onClick={() => handleDownloadRenderedVideo('final')}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-45"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Unduh Video (.mp4)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!exportGate.draftAllowed}
+                    onClick={() => handleDownloadRenderedVideo('draft')}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-950/40 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-900/40 disabled:opacity-45"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Unduh Draft (.mp4)</span>
+                  </button>
+                </div>
               </div>
 
               {/* SRT */}
@@ -3835,17 +5133,17 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
               </div>
             </div>
 
-            {qcReport?.verdict === 'REJECT' && finalQaBlock.reasons.length > 0 && (
+            {exportGate.reasons.length > 0 && renderedVideo && (
               <div
                 role="alert"
                 className="mt-3 rounded-lg border border-rose-500/40 bg-rose-950/60 px-3.5 py-2.5 text-xs text-rose-100 space-y-1"
               >
                 <p className="font-semibold flex items-center gap-1.5">
                   <ShieldAlert className="h-4 w-4 text-rose-300 shrink-0" aria-hidden="true" />
-                  <span>Gerbang QA Final Memblokir Publikasi &amp; Export MP4</span>
+                  <span>Gerbang QA Memblokir Export Final &amp; Publikasi (draft berlabel saja)</span>
                 </p>
                 <ul className="list-disc pl-5 text-[11px] text-rose-200">
-                  {finalQaBlock.reasons.map((reason, idx) => (
+                  {exportGate.reasons.map((reason, idx) => (
                     <li key={idx}>{reason}</li>
                   ))}
                 </ul>
@@ -3853,11 +5151,12 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
             )}
           </Card>
 
-          {/* 8. Metadata Upload (Langkah 12 — Teks Salin-Tempel Manual) */}
+          {/* Teks untuk upload */}
           {uploadMetadata && (
             <Card
-              title="8. Metadata Upload YouTube Studio (Langkah 12 — Salin Manual)"
-              description="Teks judul, deskripsi, tag, dan chapter otomatis dari timestamp kalimat TTS. Upload ke YouTube/TikTok dilakukan manual (tanpa API otomatis)."
+              title="Teks untuk upload"
+              className="order-[7]"
+              description="Judul, deskripsi, tag, dan chapter siap salin ke YouTube Studio. Upload tetap manual."
               headerAction={
                 <button
                   type="button"
@@ -3945,19 +5244,25 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
                       Salin Deskripsi
                     </button>
                   </div>
-                  <pre className="max-h-36 overflow-auto font-mono text-[11px] text-slate-200 whitespace-pre-wrap">
-                    {uploadMetadata.description}
-                  </pre>
+                  <details data-testid="rakit-metadata-deskripsi">
+                    <summary className="cursor-pointer text-[11px] font-medium text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded">
+                      Lihat deskripsi lengkap
+                    </summary>
+                    <pre className="mt-2 max-h-36 overflow-auto font-mono text-[11px] text-slate-200 whitespace-pre-wrap">
+                      {uploadMetadata.description}
+                    </pre>
+                  </details>
                 </div>
               </div>
             </Card>
           )}
 
-          {/* 9. Shorts QA Stub (Langkah 13) */}
+          {/* Cek Shorts */}
           {shortsQaReport && (
             <Card
-              title="9. Shorts QA Stub (Langkah 13)"
-              description="Pemeriksaan cepat kesiapan format Shorts: durasi <= 60 detik, rasio vertikal 9:16, hook di 30 detik pertama, dan subtitle terbaca."
+              title="Cek Shorts"
+              className="order-[8]"
+              description="Pemeriksaan cepat kesiapan format Shorts: durasi <= 60 detik, rasio vertikal 9:16, hook di 5 detik pertama, dan subtitle terbaca."
               headerAction={
                 <span
                   className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase ${
@@ -3998,11 +5303,14 @@ export const RakitVideo: React.FC<RakitVideoProps> = ({ renderRunner }) => {
           )}
 
           {/* Ringkasan Status Workflow v2 */}
-          <WorkflowV2Status steps={workflowV2Steps} />
+          <div className="order-[10]">
+            <WorkflowV2Status steps={workflowV2Steps} />
+          </div>
         </>
       ) : (
         <Card
           title="Belum Ada EDL Aktif"
+          className="order-1"
           description="Pilih paket riwayat di atas lalu klik 'Impor Paket ke EDL', atau klik 'Buat EDL Kosong' untuk mulai merakit timeline."
         >
           <p className="text-xs text-slate-400">

@@ -1,9 +1,6 @@
-import {
-  DEFAULT_ELEVENLABS_MODEL,
-  ELEVENLABS_TTS_MODELS,
-  type ElevenLabsTtsModelId,
-} from '../../shared/constants';
-import { getEnv } from '../config';
+import { MODEL_ID_REGEX } from '../../shared/constants';
+import { getEnv, providerConnectionSource } from '../config';
+import { isProviderDisabled } from '../providerKeys';
 import {
   combineAbortSignals,
   parseRetryAfterMs,
@@ -29,22 +26,35 @@ export interface ElevenLabsTtsResult {
   audioBase64: string;
   mimeType: 'audio/mpeg';
   format: 'mp3';
-  model: ElevenLabsTtsModelId;
+  model: string;
   voice: string;
   latencyMs: number;
 }
 
-export function validateElevenLabsModelId(rawModel?: string): ElevenLabsTtsModelId {
-  const candidate = (rawModel ?? '').trim() || DEFAULT_ELEVENLABS_MODEL;
-  if (!(ELEVENLABS_TTS_MODELS as readonly string[]).includes(candidate)) {
+/**
+ * Model ElevenLabs berasal dari tab Pengaturan Model (config user), bukan allowlist
+ * hardcode server. Server hanya memvalidasi format ID; model kosong ditolak jujur
+ * (tidak diganti default diam-diam).
+ */
+export function validateElevenLabsModelId(rawModel?: string): string {
+  const candidate = (rawModel ?? '').trim();
+  if (!candidate) {
     throw new ProviderCallError(
       'invalid_request',
       400,
-      `Model ElevenLabs "${candidate}" tidak didukung. Model yang diizinkan: ${ELEVENLABS_TTS_MODELS.join(', ')}.`,
+      'Model ElevenLabs belum diatur di Pengaturan Model. Isi model pada slot Dialog/SFX/Musik ElevenLabs atau TTS terlebih dahulu.',
       false
     );
   }
-  return candidate as ElevenLabsTtsModelId;
+  if (candidate.length > 120 || !MODEL_ID_REGEX.test(candidate)) {
+    throw new ProviderCallError(
+      'invalid_request',
+      400,
+      `ID model ElevenLabs "${candidate}" tidak valid (hanya huruf, angka, titik, garis bawah, titik dua, garis miring, dan tanda hubung).`,
+      false
+    );
+  }
+  return candidate;
 }
 
 export function validateElevenLabsVoiceId(rawVoice?: string): string {
@@ -326,6 +336,233 @@ export async function callElevenLabsTts(
         errorName,
         sanitizedMessage: sanitizeErrorMessage(err),
       }
+    );
+  } finally {
+    cleanup();
+  }
+}
+
+export interface ElevenLabsAudioResult {
+  audioBase64: string;
+  mimeType: 'audio/mpeg';
+  latencyMs: number;
+  alignment?: unknown;
+  normalizedAlignment?: unknown;
+}
+
+async function callElevenLabsAudioEndpoint(
+  endpoint: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = fetch
+): Promise<ElevenLabsAudioResult> {
+  const apiKey = getEnv().elevenlabsApiKey;
+  if (!apiKey) {
+    throw new ProviderCallError('capability_missing', 400, 'ELEVENLABS_API_KEY belum terkonfigurasi di environment server.', false);
+  }
+  const start = Date.now();
+  const res = await fetchFn(endpoint, {
+    method: 'POST',
+    headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json', Accept: 'audio/mpeg, application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) {
+    const detail = extractElevenLabsErrorMessage(await res.text().catch(() => ''));
+    throw mapElevenLabsHttpError(res.status, detail, res.status === 429 ? parseRetryAfterMs(res.headers.get('retry-after')) : undefined);
+  }
+  const contentType = res.headers.get('content-type') ?? '';
+  if (contentType.includes('application/json')) {
+    const json = await res.json() as { audio_base64?: string; alignment?: unknown; normalized_alignment?: unknown };
+    if (!json.audio_base64) throw new ProviderCallError('provider_error', 502, 'Respons ElevenLabs tidak berisi audio.', false);
+    return { audioBase64: json.audio_base64, mimeType: 'audio/mpeg', latencyMs: Date.now() - start, alignment: json.alignment, normalizedAlignment: json.normalized_alignment };
+  }
+  const buffer = await res.arrayBuffer();
+  if (buffer.byteLength === 0 || buffer.byteLength > MAX_TTS_AUDIO_BYTES) {
+    throw new ProviderCallError('provider_error', 502, 'Respons audio ElevenLabs kosong atau terlalu besar.', false);
+  }
+  return { audioBase64: Buffer.from(buffer).toString('base64'), mimeType: 'audio/mpeg', latencyMs: Date.now() - start };
+}
+
+/**
+ * Teks dialog yang dikirim ke ElevenLabs. Endpoint text-to-dialogue yang
+ * dipakai tidak punya field emosi terpisah (inputs hanya text + voice_id),
+ * jadi emosi per baris disematkan sebagai audio tag arahan "[emosi]" di
+ * depan kalimat — konvensi arahan ElevenLabs, bukan bagian dialog terucap;
+ * kalimatnya sendiri tidak diubah. Kurung siku/baris baru di emosi dibuang
+ * agar tag tidak bisa membobol formatnya.
+ */
+export function elevenLabsDialogueText(text: string, emotion?: string): string {
+  const cleanEmotion = (emotion ?? '').replace(/[\[\]\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  return cleanEmotion ? `[${cleanEmotion}] ${text}` : text;
+}
+
+export function callElevenLabsDialogue(lines: Array<{ text: string; voiceId: string; emotion?: string }>, model?: string, signal?: AbortSignal, fetchFn?: typeof fetch) {
+  return callElevenLabsAudioEndpoint(
+    'https://api.elevenlabs.io/v1/text-to-dialogue/with-timestamps',
+    {
+      inputs: lines.map((line) => ({
+        text: elevenLabsDialogueText(line.text, line.emotion),
+        voice_id: validateElevenLabsVoiceId(line.voiceId),
+      })),
+      model_id: validateElevenLabsModelId(model),
+    },
+    signal,
+    fetchFn
+  );
+}
+
+export function callElevenLabsSoundEffect(prompt: string, durationSec?: number, signal?: AbortSignal, fetchFn?: typeof fetch, model?: string) {
+  return callElevenLabsAudioEndpoint(
+    'https://api.elevenlabs.io/v1/sound-generation',
+    {
+      text: prompt,
+      ...(durationSec ? { duration_seconds: durationSec } : {}),
+      ...(model?.trim() ? { model_id: validateElevenLabsModelId(model) } : {}),
+    },
+    signal,
+    fetchFn
+  );
+}
+
+export function callElevenLabsMusic(prompt: string, durationSec: number, signal?: AbortSignal, fetchFn?: typeof fetch, model?: string) {
+  return callElevenLabsAudioEndpoint(
+    'https://api.elevenlabs.io/v1/music',
+    {
+      prompt,
+      music_length_ms: Math.round(durationSec * 1000),
+      force_instrumental: true,
+      ...(model?.trim() ? { model_id: validateElevenLabsModelId(model) } : {}),
+    },
+    signal,
+    fetchFn
+  );
+}
+
+export interface ElevenLabsAudioFallbackResult<T> {
+  result: T;
+  modelUsed: string;
+  usedFallbackModel: boolean;
+}
+
+/**
+ * Panggil audio ElevenLabs dengan model utama slot; bila gagal dengan error
+ * retryable (429/5xx/jaringan — pola fallback agent di retry.ts) dan user
+ * mengisi model cadangan slot yang berbeda, coba cadangan SEKALI. Error
+ * auth/izin/invalid/kuota tidak dicoba ke cadangan. Model yang benar-benar
+ * dipakai selalu dilaporkan pemanggil (tidak diganti diam-diam).
+ */
+export async function callElevenLabsAudioWithFallback<T>(
+  primaryModel: string | undefined,
+  fallbackModel: string | undefined,
+  call: (model: string | undefined) => Promise<T>,
+  beforeFallbackCall?: () => void
+): Promise<ElevenLabsAudioFallbackResult<T>> {
+  const primary = primaryModel?.trim() || undefined;
+  const fallback = fallbackModel?.trim() || undefined;
+  try {
+    const result = await call(primary);
+    return { result, modelUsed: primary ?? '', usedFallbackModel: false };
+  } catch (err) {
+    const canFallback =
+      fallback !== undefined &&
+      fallback !== primary &&
+      err instanceof ProviderCallError &&
+      err.retryable;
+    if (!canFallback) throw err;
+    beforeFallbackCall?.();
+    const result = await call(fallback);
+    return { result, modelUsed: fallback, usedFallbackModel: true };
+  }
+}
+
+export interface ElevenLabsKeyStatus {
+  keyConfigured: boolean;
+  connectionSource: 'app' | 'server' | 'none' | 'disabled';
+  available: boolean;
+  statusNote: string;
+}
+
+/** Status kunci ElevenLabs untuk UI: boolean saja, nilai kunci tidak bocor. */
+export function getElevenLabsStatus(): ElevenLabsKeyStatus {
+  const keyConfigured = getEnv().elevenlabsApiKey.length > 0;
+  return {
+    keyConfigured,
+    connectionSource: providerConnectionSource('elevenlabs'),
+    available: keyConfigured,
+    statusNote: isProviderDisabled('elevenlabs')
+      ? 'Diputus dari app. Kunci server tidak dipakai; klik Sambungkan ulang di layar Koneksi untuk menghidupkannya lagi.'
+      : keyConfigured
+        ? 'ELEVENLABS_API_KEY terkonfigurasi di server (nilai kunci tidak ditampilkan). Slot dialog/SFX/musik diatur terpisah di Pengaturan Model.'
+        : 'ELEVENLABS_API_KEY belum terkonfigurasi di environment server; audio ElevenLabs belum bisa dibuat.',
+  };
+}
+
+/**
+ * Tes koneksi ElevenLabs yang jujur: GET /v1/models dengan kunci server,
+ * tanpa membuat audio (tidak memakai kredit generate). Sukses hanya
+ * membuktikan kunci diterima ElevenLabs — bukan model/voice slot valid
+ * dan bukan saldo cukup. Fetch bisa di-mock di tes.
+ */
+export async function testElevenLabsConnection(
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal
+): Promise<{ latencyMs: number; message: string }> {
+  const apiKey = getEnv().elevenlabsApiKey;
+  if (!apiKey) {
+    throw new ProviderCallError(
+      'capability_missing',
+      400,
+      'ELEVENLABS_API_KEY belum terkonfigurasi di environment server.',
+      false
+    );
+  }
+  const start = Date.now();
+  const { signal: combined, cleanup, isCallerAborted } = combineAbortSignals(signal, 20_000);
+  try {
+    const res = await fetchFn('https://api.elevenlabs.io/v1/models', {
+      method: 'GET',
+      headers: { 'xi-api-key': apiKey, Accept: 'application/json' },
+      redirect: 'error',
+      signal: combined,
+    });
+    if (!res.ok) {
+      const detail = extractElevenLabsErrorMessage(await res.text().catch(() => ''));
+      throw mapElevenLabsHttpError(
+        res.status,
+        detail,
+        res.status === 429 ? parseRetryAfterMs(res.headers.get('retry-after')) : undefined
+      );
+    }
+    // Buang body tanpa menampilkan isinya (bisa memuat detail akun/model).
+    await res.text().catch(() => '');
+    return {
+      latencyMs: Date.now() - start,
+      message:
+        'Koneksi ElevenLabs berhasil: kunci server diterima (GET /v1/models, tanpa membuat audio). Ini belum membuktikan model/voice tiap slot valid atau saldo cukup.',
+    };
+  } catch (err) {
+    if (err instanceof ProviderCallError) throw err;
+    if (isCallerAborted()) {
+      throw new ProviderCallError('timeout', 499, 'Tes koneksi ElevenLabs dibatalkan.', false, {
+        errorKind: 'local_timeout',
+        errorName: 'AbortError',
+      });
+    }
+    if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+      throw new ProviderCallError(
+        'timeout',
+        504,
+        'Tes koneksi ElevenLabs melewati batas waktu (timeout).',
+        false,
+        { errorKind: 'local_timeout', errorName: err.name }
+      );
+    }
+    throw new ProviderCallError(
+      'provider_error',
+      502,
+      `Gagal menghubungi ElevenLabs: ${sanitizeErrorMessage(err)}`,
+      false
     );
   } finally {
     cleanup();

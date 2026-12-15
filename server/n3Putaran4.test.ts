@@ -16,7 +16,6 @@ import {
   getEffectiveModelAllowlist,
   recordCatalogFreeModels,
 } from './config';
-import { callApinexChat } from './providers/apinex';
 import { FIXTURES } from './providers/mockFixtures';
 import { withRetryAndFallback } from './providers/retry';
 import {
@@ -54,7 +53,7 @@ test('N3-01a: twoStep repair pass mempertahankan output sebelumnya + WEB_SEARCH_
   resetAuthStateForTests();
   const capturedCalls: LLMRequest[] = [];
 
-  const fakeTwoStepProvider = makeDummyProvider('openrouter', {
+  const fakeTwoStepProvider = makeDummyProvider('gemini', {
     async generate(req) {
       capturedCalls.push(req);
       if (capturedCalls.length === 1) {
@@ -93,8 +92,8 @@ test('N3-01a: twoStep repair pass mempertahankan output sebelumnya + WEB_SEARCH_
       knowledge: DEFAULT_KNOWLEDGE,
       config: {
         ...DEFAULT_MODEL_CONFIGS.find((c) => c.agentId === 'researcher')!,
-        providerId: 'openrouter',
-        model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+        providerId: 'gemini',
+        model: 'gemini-4-hydrogen',
         searchMode: 'two_step',
         useSearch: true,
       },
@@ -122,59 +121,34 @@ test('N3-01a: twoStep repair pass mempertahankan output sebelumnya + WEB_SEARCH_
   resetAuthStateForTests();
 });
 
-test('N3-01b: APInex single-step menyimpan searchNotes sehingga repair pass mendapat catatan pencarian', async () => {
-  const prevKey = process.env.APINEX_API_KEY;
-  process.env.APINEX_API_KEY = 'sk-apx-n3-01-test';
+test('N3-01b: provider single-step menyimpan searchNotes sehingga repair pass mendapat catatan pencarian', async () => {
   resetAuthStateForTests();
   try {
-    let chatCallCount = 0;
-    const repairBodies: Array<{ messages?: Array<{ role: string; content: string }> }> = [];
+    let generateCalls = 0;
+    const capturedRequests: LLMRequest[] = [];
 
-    const stubFetch: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url.includes('/v1/tools/web/search')) {
-        return new Response(
-          JSON.stringify({
-            results: {
-              web: [
-                {
-                  title: 'Fakta APInex',
-                  url: 'https://example.com/apinex-fact',
-                  snippet: 'Data pencarian APInex untuk repair pass.',
-                },
-              ],
-            },
-          }),
-          { status: 200 }
-        );
-      }
-      chatCallCount += 1;
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        messages?: Array<{ role: string; content: string }>;
-      };
-      repairBodies.push(body);
-      if (chatCallCount === 1) {
-        return new Response(
-          JSON.stringify({
-            choices: [{ finish_reason: 'stop', message: { content: '{"bad":"schema"}' } }],
-            usage: { total_tokens: 25 },
-          }),
-          { status: 200 }
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(FIXTURES.researcher) } }],
-          usage: { total_tokens: 35 },
-        }),
-        { status: 200 }
-      );
-    };
+    // Provider single-step generik: pass pertama mengembalikan JSON tidak valid
+    // beserta searchNotes; repair pass harus menerima catatan pencarian itu.
+    const singleStepStubProvider = makeDummyProvider('gemini', {
+      async generate(req) {
+        capturedRequests.push(req);
+        generateCalls += 1;
+        if (generateCalls === 1) {
+          return {
+            text: '{"bad":"schema"}',
+            tokens: 25,
+            sources: [{ title: 'Sumber generik', url: 'https://example.com/generik' }],
+            searchNotes: 'Data pencarian generik untuk repair pass.',
+          };
+        }
+        return { text: JSON.stringify(FIXTURES.researcher), tokens: 35 };
+      },
+    });
 
-    const directApinexRes = await callApinexChat(
+    const directRes = await singleStepStubProvider.generate(
       {
         system: 'sys',
-        messages: [{ role: 'user', content: 'topik: uji apinex' }],
+        messages: [{ role: 'user', content: 'topik: uji single-step' }],
         schemaId: 'researcher',
         jsonMode: 'prompt_only',
         temperature: null,
@@ -182,17 +156,13 @@ test('N3-01b: APInex single-step menyimpan searchNotes sehingga repair pass mend
         useSearch: true,
         timeoutMs: 5000,
       },
-      'free/gemini-4-hydrogen',
-      stubFetch
+      'gemini-4-hydrogen'
     );
-    assert.ok(directApinexRes.searchNotes?.includes('Data pencarian APInex'));
+    assert.ok(directRes.searchNotes?.includes('Data pencarian generik'));
 
-    // Jalankan penuh lewat runAgent dengan providerOverride memakai fetch stub
-    chatCallCount = 0;
-    repairBodies.length = 0;
-    const apinexStubProvider = makeDummyProvider('apinex', {
-      generate: (req, model) => callApinexChat(req, model, stubFetch),
-    });
+    // Jalankan penuh lewat runAgent dengan providerOverride
+    generateCalls = 0;
+    capturedRequests.length = 0;
 
     const agentRes = await runAgent(
       {
@@ -200,33 +170,31 @@ test('N3-01b: APInex single-step menyimpan searchNotes sehingga repair pass mend
         mode: 'default',
         input: {
           targetPlatform: 'youtube_shorts',
-          topic: 'Fakta APInex',
+          topic: 'Fakta generik',
           profile: SAMPLE_PROFILE_FOR_TEST,
         },
         profile: SAMPLE_PROFILE_FOR_TEST,
         knowledge: DEFAULT_KNOWLEDGE,
         config: {
           ...DEFAULT_MODEL_CONFIGS.find((c) => c.agentId === 'researcher')!,
-          providerId: 'apinex',
-          model: 'free/gemini-4-hydrogen',
+          providerId: 'gemini',
+          model: 'gemini-4-hydrogen',
           searchMode: 'single',
           useSearch: true,
         },
       },
-      { providerOverride: apinexStubProvider }
+      { providerOverride: singleStepStubProvider }
     );
 
-    assert.equal(repairBodies.length, 2);
-    const secondPayloadText = (repairBodies[1].messages ?? [])
+    assert.equal(capturedRequests.length, 2);
+    const secondPayloadText = (capturedRequests[1].messages ?? [])
       .map((m) => m.content)
       .join('\n');
     assert.ok(secondPayloadText.includes('WEB_SEARCH_NOTES'));
-    assert.ok(secondPayloadText.includes('Data pencarian APInex untuk repair pass.'));
+    assert.ok(secondPayloadText.includes('Data pencarian generik untuk repair pass.'));
     assert.equal(agentRes.repairedWithoutGrounding, undefined);
     assert.equal(agentRes.groundedSourceCount, 1);
   } finally {
-    if (prevKey === undefined) delete process.env.APINEX_API_KEY;
-    else process.env.APINEX_API_KEY = prevKey;
     resetAuthStateForTests();
   }
 });
@@ -316,55 +284,39 @@ test('N3-01c: search aktif tanpa searchNotes yang memicu repair mengosongkan sou
   resetAuthStateForTests();
 });
 
-test('N3-05: allowlist model berlaku untuk seluruh provider live pada HOST non-loopback & env eksplisit, sementara loopback & mock terbuka', () => {
+test('N3-05: allowlist eksplisit mengikat; allowlist env kosong menerima model pilihan user; OpenRouter/Nous diblokir', () => {
   const keys = [
     'HOST',
     'GEMINI_MODEL_ALLOWLIST',
     'OPENROUTER_MODEL_ALLOWLIST',
     'NOUS_MODEL_ALLOWLIST',
-    'APINEX_MODEL_ALLOWLIST',
   ] as const;
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
 
   try {
-    // 1. Non-loopback + allowlist kosong -> hanya model default + auto-free fallback masing-masing provider
     process.env.HOST = '0.0.0.0';
     process.env.GEMINI_MODEL_ALLOWLIST = '';
     process.env.OPENROUTER_MODEL_ALLOWLIST = '';
     process.env.NOUS_MODEL_ALLOWLIST = '';
-    process.env.APINEX_MODEL_ALLOWLIST = '';
 
-    for (const providerId of ['openrouter', 'nous', 'apinex'] as const) {
-      const allowed = getEffectiveModelAllowlist(providerId);
-      assert.ok(allowed.includes(AUTO_FREE_FALLBACK_MODELS[providerId]));
-      const provider = makeDummyProvider(providerId);
-
-      assert.doesNotThrow(() =>
-        validateConfig(
-          {
-            ...DEFAULT_MODEL_CONFIGS[0],
-            providerId,
-            model: AUTO_FREE_FALLBACK_MODELS[providerId],
-          },
-          provider
-        )
-      );
-
+    assert.deepEqual(getEffectiveModelAllowlist('gemini'), []);
+    assert.doesNotThrow(() =>
+      validateConfig(
+        { ...DEFAULT_MODEL_CONFIGS[0], providerId: 'gemini', model: 'gemini-4-hydrogen' },
+        makeDummyProvider('gemini')
+      )
+    );
+    // Config lama OpenRouter/Nous: ditolak jujur sebelum panggilan apa pun.
+    for (const providerId of ['openrouter', 'nous'] as const) {
       assert.throws(
         () =>
           validateConfig(
-            {
-              ...DEFAULT_MODEL_CONFIGS[0],
-              providerId,
-              model: 'arbitrary/paid-model-v9',
-            },
-            provider
+            { ...DEFAULT_MODEL_CONFIGS[0], providerId, model: 'vendor/model:free' },
+            makeDummyProvider(providerId)
           ),
-        (err: unknown) => err instanceof AppApiError && err.code === 'invalid_request'
+        /sudah dihapus/
       );
     }
-
-    // Provider mock dikecualikan meski HOST non-loopback
     assert.deepEqual(getEffectiveModelAllowlist('mock'), []);
     assert.doesNotThrow(() =>
       validateConfig(
@@ -373,86 +325,24 @@ test('N3-05: allowlist model berlaku untuk seluruh provider live pada HOST non-l
       )
     );
 
-    // 2. Kontrol negatif: loopback + allowlist kosong -> terbuka
+    // Env eksplisit GEMINI_MODEL_ALLOWLIST berlaku bahkan pada loopback.
     process.env.HOST = '127.0.0.1';
-    assert.deepEqual(getEffectiveModelAllowlist('openrouter'), []);
-    assert.doesNotThrow(() =>
-      validateConfig(
-        {
-          ...DEFAULT_MODEL_CONFIGS[0],
-          providerId: 'openrouter',
-          model: 'arbitrary/paid-model-v9',
-        },
-        makeDummyProvider('openrouter')
-      )
-    );
-
-    // 3. Env eksplisit OPENROUTER_MODEL_ALLOWLIST berlaku bahkan pada loopback
-    process.env.OPENROUTER_MODEL_ALLOWLIST = 'vendor/allowed-a,vendor/allowed-b';
-    assert.deepEqual(getEffectiveModelAllowlist('openrouter'), [
-      'vendor/allowed-a',
-      'vendor/allowed-b',
+    process.env.GEMINI_MODEL_ALLOWLIST = 'gemini-allowed-a,gemini-allowed-b';
+    assert.deepEqual(getEffectiveModelAllowlist('gemini'), [
+      'gemini-allowed-a',
+      'gemini-allowed-b',
     ]);
     assert.doesNotThrow(() =>
       validateConfig(
-        { ...DEFAULT_MODEL_CONFIGS[0], providerId: 'openrouter', model: 'vendor/allowed-b' },
-        makeDummyProvider('openrouter')
+        { ...DEFAULT_MODEL_CONFIGS[0], providerId: 'gemini', model: 'gemini-allowed-b' },
+        makeDummyProvider('gemini')
       )
     );
     assert.throws(
       () =>
         validateConfig(
-          { ...DEFAULT_MODEL_CONFIGS[0], providerId: 'openrouter', model: 'vendor/unlisted' },
-          makeDummyProvider('openrouter')
-        ),
-      (err: unknown) => err instanceof AppApiError && err.code === 'invalid_request'
-    );
-    // Model gratis katalog (free/* di APInex, *:free di OpenRouter/Nous, dan cache isFree katalog) tetap diizinkan saat tidak ada allowlist eksplisit
-    process.env.HOST = '0.0.0.0';
-    process.env.OPENROUTER_MODEL_ALLOWLIST = '';
-    assert.doesNotThrow(() =>
-      validateConfig(
-        {
-          ...DEFAULT_MODEL_CONFIGS[0],
-          providerId: 'apinex',
-          model: 'free/glm-5.3',
-        },
-        makeDummyProvider('apinex')
-      )
-    );
-    assert.doesNotThrow(() =>
-      validateConfig(
-        {
-          ...DEFAULT_MODEL_CONFIGS[0],
-          providerId: 'openrouter',
-          model: 'meta-llama/llama-3.3-70b-instruct:free',
-        },
-        makeDummyProvider('openrouter')
-      )
-    );
-    recordCatalogFreeModels('apinex', ['custom-zero-dollar-catalog-model']);
-    assert.doesNotThrow(() =>
-      validateConfig(
-        {
-          ...DEFAULT_MODEL_CONFIGS[0],
-          providerId: 'apinex',
-          model: 'custom-zero-dollar-catalog-model',
-        },
-        makeDummyProvider('apinex')
-      )
-    );
-
-    // Env eksplisit tetap ketat (mengabaikan free/* bila tidak tercantum di APINEX_MODEL_ALLOWLIST)
-    process.env.APINEX_MODEL_ALLOWLIST = 'free/gemini-4-hydrogen';
-    assert.throws(
-      () =>
-        validateConfig(
-          {
-            ...DEFAULT_MODEL_CONFIGS[0],
-            providerId: 'apinex',
-            model: 'free/glm-5.3',
-          },
-          makeDummyProvider('apinex')
+          { ...DEFAULT_MODEL_CONFIGS[0], providerId: 'gemini', model: 'gemini-unlisted' },
+          makeDummyProvider('gemini')
         ),
       (err: unknown) => err instanceof AppApiError && err.code === 'invalid_request'
     );
@@ -503,7 +393,7 @@ test('N3-06: GET /api/providers/nous/models mengembalikan 404 saat HOST non-loop
     globalThis.fetch = (async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.startsWith('http://127.0.0.1:')) return prevFetch(input, init);
-      return new Response(JSON.stringify({ data: [{ id: 'nvidia/nemotron-3-ultra-550b-a55b:free' }] }), {
+      return new Response(JSON.stringify({ data: [{ id: 'gemini-4-hydrogen' }] }), {
         status: 200,
       });
     }) as typeof fetch;

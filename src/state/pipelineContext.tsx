@@ -8,7 +8,8 @@ import {
   runPipeline,
   skipStep,
 } from '../agents/pipeline';
-import { useStore } from './store';
+import { currentProfileLabel, firstChannelProfileId, useStore } from './store';
+import { filterByActiveProfile } from '../../shared/profileLabel';
 
 export interface PipelineContextValue {
   isBusy: boolean;
@@ -40,13 +41,26 @@ export const PipelineProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const makeCtx = useCallback(
     (signal: AbortSignal) => {
       const snap = stateRef.current;
+      const profileLabel = currentProfileLabel(snap);
+      const firstProfileId = firstChannelProfileId(snap);
       return {
         profile: snap.profile,
+        profileLabel,
+        firstProfileId,
         styleProfiles: snap.styleProfiles,
         modelConfigs: snap.modelConfigs,
         knowledge: snap.knowledge,
         history: snap.history,
-        analyticsSummary: buildAnalyticsSummary(snap.analyticsEntries ?? []),
+        // Ringkasan analitik hanya milik profil aktif (data lama tanpa
+        // label hanya ikut profil pertama).
+        analyticsSummary: buildAnalyticsSummary(
+          filterByActiveProfile(
+            snap.analyticsEntries ?? [],
+            (entry) => entry.profileLabel,
+            profileLabel.profileId,
+            firstProfileId
+          )
+        ),
         signal,
         onRunUpdate: (run: PipelineRun) => {
           dispatch({ type: 'SET_ACTIVE_RUN', run });
@@ -87,7 +101,7 @@ export const PipelineProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     (input: RunInput) =>
       runWithController(
         (signal) => runPipeline(input, makeCtx(signal)),
-        'Gagal memulai pipeline Studio Video.'
+        'Gagal memulai pipeline Rencana Video.'
       ),
     [makeCtx, runWithController]
   );

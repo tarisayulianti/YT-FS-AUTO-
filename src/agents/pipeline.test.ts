@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FIXTURES } from '../../server/providers/mockFixtures';
+import { buildMockComplianceForInput, buildMockOrchestratorForInput, FIXTURES } from '../../server/providers/mockFixtures';
 import { SAMPLE_PROFILE_FOR_TEST } from '../../shared/agentInputs';
 import type { AgentRunRequest } from '../../shared/api';
 import type { AgentResult, HistoryEntry, PipelineRun } from '../../shared/schemas';
@@ -16,8 +16,13 @@ import {
   type PipelineContext,
 } from './pipeline';
 
-function fixtureFor(agentId: AgentResult['agentId']): unknown {
-  return agentId === 'style_analyst' ? FIXTURES.styleAnalyst : FIXTURES[agentId];
+function fixtureFor(agentId: AgentResult['agentId'], input?: Record<string, unknown>): unknown {
+  if (agentId === 'compliance' && input) return buildMockComplianceForInput(input);
+  if (agentId === 'style_analyst') return FIXTURES.styleAnalyst;
+  if (agentId === 'orchestrator') {
+    return input ? buildMockOrchestratorForInput(input) : FIXTURES.orchestrator;
+  }
+  return FIXTURES[agentId];
 }
 
 function makeResult(agentId: AgentResult['agentId'], output: unknown): AgentResult {
@@ -68,7 +73,7 @@ test('runPipeline mengirim researchSummary ke Compliance dan menyelesaikan alur 
   const seenRequests: AgentRunRequest[] = [];
   const { ctx, savedHistory } = makeBaseCtx(async (req) => {
     seenRequests.push(req);
-    return makeResult(req.agentId, fixtureFor(req.agentId));
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
   });
 
   const completed = await runPipeline(
@@ -118,6 +123,7 @@ test('F-14: putaran revisi mereset downstream + compliance + orchestrator, menyi
               severity: 'high',
               relatedAgent: 'scriptwriter',
               problem: 'Klaim terlalu mutlak',
+              evidence: 'Section naskah: klaim terlalu mutlak tanpa dasar.',
               fix: 'Gunakan bahasa kehati-hatian',
             },
           ],
@@ -126,7 +132,19 @@ test('F-14: putaran revisi mereset downstream + compliance + orchestrator, menyi
       return makeResult('compliance', FIXTURES.compliance);
     }
 
-    return makeResult(req.agentId, fixtureFor(req.agentId));
+    if (req.agentId === 'scriptwriter' && req.revisionFeedback) {
+      const script = structuredClone(fixtureFor('scriptwriter')) as Record<string, unknown>;
+      script.cta =
+        'Dengan bahasa kehati-hatian, klaim yang terlalu mutlak tadi perlu dicek lagi di komentar.';
+      script.revisionApplied = {
+        addressedIssues: req.revisionFeedback.issues.map((issue) => issue.problem),
+        changes: req.revisionFeedback.issues.map(
+          (issue) => `Perbaikan diterapkan: ${issue.fix}`
+        ),
+      };
+      return makeResult('scriptwriter', script);
+    }
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
   });
 
   const interrupted = await runPipeline(
@@ -171,7 +189,7 @@ test('F-17, F-19, retryStep: lock berjalan sebelum onRunUpdate, retryStep merese
     if (req.agentId === 'scriptwriter') {
       await gate;
     }
-    return makeResult(req.agentId, fixtureFor(req.agentId));
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
   });
   slowCtx.onRunUpdate = (r) => updates.push(r);
 
@@ -216,7 +234,7 @@ test('F-17, F-19, retryStep: lock berjalan sebelum onRunUpdate, retryStep merese
   const retryAgents: string[] = [];
   const { ctx: retryCtx, savedHistory } = makeBaseCtx(async (req) => {
     retryAgents.push(req.agentId);
-    return makeResult(req.agentId, fixtureFor(req.agentId));
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
   }, preservedHistory);
 
   const retried = await retryStep(doneRun, 'packaging', retryCtx);
@@ -233,7 +251,7 @@ test('Pipeline (a) langkah gagal menghentikan pipeline & (b) resume dari langkah
       failOnce = false;
       throw new Error('Visual agent failed');
     }
-    return makeResult(req.agentId, fixtureFor(req.agentId));
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
   });
 
   const res1 = await runPipeline(
@@ -255,10 +273,10 @@ test('Pipeline (c) revise mentok MAX_REVISION_ROUNDS berstatus blocked', async (
       return makeResult('compliance', {
         ...(FIXTURES.compliance as Record<string, unknown>),
         verdict: 'revise',
-        issues: [{ severity: 'high', relatedAgent: 'scriptwriter', problem: 'Masalah', fix: 'Perbaiki' }],
+        issues: [{ severity: 'high', relatedAgent: 'scriptwriter', problem: 'Masalah klaim naskah', evidence: 'Section naskah: klaim bermasalah tanpa dasar.', fix: 'Perbaiki klaim naskah' }],
       });
     }
-    return makeResult(req.agentId, fixtureFor(req.agentId));
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
   });
 
   const run = await runPipeline(
@@ -269,7 +287,7 @@ test('Pipeline (c) revise mentok MAX_REVISION_ROUNDS berstatus blocked', async (
 });
 
 test('Pipeline (d) compliance tidak bisa di-skip', async () => {
-  const { ctx } = makeBaseCtx(async (req) => makeResult(req.agentId, fixtureFor(req.agentId)));
+  const { ctx } = makeBaseCtx(async (req) => makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>)));
   const initial = await runPipeline(
     { topic: 'Uji skip compliance', targetPlatform: 'youtube_shorts', includeResearch: false },
     ctx
@@ -284,7 +302,7 @@ test('Pipeline (d) compliance tidak bisa di-skip', async () => {
   );
 });
 
-test('Pipeline (e) script dengan hook > 30s memicu gerbang QA naskah gagal & memblokir pipeline', async () => {
+test('Pipeline (e) script Shorts dengan hook > 5s memicu gerbang QA naskah gagal & memblokir pipeline', async () => {
   const badScriptFixture = {
     ...(FIXTURES.scriptwriter as any),
     script: [
@@ -303,7 +321,7 @@ test('Pipeline (e) script dengan hook > 30s memicu gerbang QA naskah gagal & mem
     if (req.agentId === 'scriptwriter') {
       return makeResult('scriptwriter', badScriptFixture);
     }
-    return makeResult(req.agentId, fixtureFor(req.agentId));
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
   });
 
   const run = await runPipeline(
@@ -315,3 +333,65 @@ test('Pipeline (e) script dengan hook > 30s memicu gerbang QA naskah gagal & mem
   assert.ok(run.steps.compliance.error?.includes('Durasi section pertama (hook)'));
 });
 
+
+
+test('Prioritas 2 pipeline: naskah Shorts total 300 detik diblokir gerbang QA', async () => {
+  const script300 = {
+    hooks: ['a', 'b', 'c'],
+    script: [
+      { section: 'Hook', durationSec: 4, narration: 'Kenapa ini penting?', onScreenText: 'Hook' },
+      { section: 'Isi', durationSec: 296, narration: 'Isi singkat.', onScreenText: 'Isi' },
+    ],
+    cta: 'Komentar',
+    estimatedDurationSec: 300,
+  };
+  const { ctx } = makeBaseCtx(async (req) =>
+    makeResult(req.agentId, req.agentId === 'scriptwriter' ? script300 : fixtureFor(req.agentId, req.input as Record<string, unknown>))
+  );
+  const run = await runPipeline(
+    { topic: 'Uji naskah 300 detik', targetPlatform: 'youtube_shorts', includeResearch: false },
+    ctx
+  );
+  assert.equal(run.status, 'blocked');
+  assert.equal(run.steps.compliance.status, 'failed');
+  assert.ok(run.steps.compliance.error?.includes('60'));
+  assert.equal(run.steps.visual.status, 'idle');
+});
+
+test('Audit C3: contentPackageId run memakai targetDuration paket (menang atas profil)', async () => {
+  const seenRequests: AgentRunRequest[] = [];
+  const { ctx } = makeBaseCtx(async (req) => {
+    seenRequests.push(req);
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
+  });
+
+  const completed = await runPipeline(
+    {
+      topic: 'Fakta unik jam atom',
+      targetPlatform: 'youtube_shorts',
+      includeResearch: false,
+      contentPackageId: 'shorts-fakta',
+    },
+    ctx
+  );
+  assert.equal(completed.status, 'completed');
+  const scriptReq = seenRequests.find((r) => r.agentId === 'scriptwriter');
+  // Server membaca targetDuration dari profil request, bukan dari input.
+  assert.equal(scriptReq?.profile.targetDuration, '45-60 detik');
+});
+
+test('Audit C3: tanpa contentPackageId run memakai targetDuration profil', async () => {
+  const seenRequests: AgentRunRequest[] = [];
+  const { ctx } = makeBaseCtx(async (req) => {
+    seenRequests.push(req);
+    return makeResult(req.agentId, fixtureFor(req.agentId, req.input as Record<string, unknown>));
+  });
+
+  const completed = await runPipeline(
+    { topic: 'Fakta unik jam atom', targetPlatform: 'youtube_shorts', includeResearch: false },
+    ctx
+  );
+  assert.equal(completed.status, 'completed');
+  const scriptReq = seenRequests.find((r) => r.agentId === 'scriptwriter');
+  assert.equal(scriptReq?.profile.targetDuration, '30-60 detik');
+});

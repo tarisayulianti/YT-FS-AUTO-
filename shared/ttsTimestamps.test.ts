@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FIXTURES } from '../server/providers/mockFixtures';
 import { SAMPLE_PROFILE_FOR_TEST } from './agentInputs';
+import type { ScriptwriterOutput } from './agentSchemas';
 import {
   EdlProjectSchema,
   importHistoryToEdl,
@@ -20,6 +21,7 @@ import {
 } from './ttsTimestamps';
 import {
   YOUTUBE_AUDIO_LIBRARY_TRACKS,
+  applyMusicLicenseEvidence,
   formatMusicLicenseAssetSource,
   hasMusicLibraryTracks,
   selectRotatedMusicTrack,
@@ -53,7 +55,18 @@ function makeSampleEntry(): HistoryEntry {
             providerId: 'mock',
             model: 'mock-sim-v1',
             latencyMs: 10,
-            output: FIXTURES.scriptwriter,
+            output: {
+              ...(structuredClone(FIXTURES.scriptwriter) as ScriptwriterOutput),
+              script: (structuredClone(FIXTURES.scriptwriter) as ScriptwriterOutput).script.map(
+                (section, index) =>
+                  index === 1
+                    ? {
+                        ...section,
+                        narration: `${section.narration} Kalimat kedua menjelaskan dampaknya.`,
+                      }
+                    : section
+              ),
+            },
           },
         },
         visual: {
@@ -319,7 +332,7 @@ test('musicLibrary: katalog dapat dicek ketersediaannya, mendukung rotasi track,
   };
   const target = resolveTargetRenderDimensions('youtube_shorts', '9:16', '720p');
 
-  // Musik dengan bukti lisensi lengkap -> PASS
+  // Musik dengan bukti lisensi lengkap dan ID nyata -> PASS (ID placeholder katalog ditolak)
   const licensedEdl: EdlProject = {
     ...baseEdl,
     clips: [
@@ -332,7 +345,13 @@ test('musicLibrary: katalog dapat dicek ketersediaannya, mendukung rotasi track,
         durationSec: baseEdl.totalDurationSec,
         sourceType: 'asset',
         label: `Musik: ${t1.title}`,
-        assetSource: formatMusicLicenseAssetSource(t1),
+        assetSource: formatMusicLicenseAssetSource(
+          applyMusicLicenseEvidence(t1, {
+            youtubeAudioLibraryId: 'real-track-123',
+            libraryUrl: 'https://studio.youtube.com/audiolibrary',
+            downloadedAt: '2026-12-01',
+          })
+        ),
       },
     ],
   };

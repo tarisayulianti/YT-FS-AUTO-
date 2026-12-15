@@ -20,10 +20,21 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
   runStatus,
 }) => {
   const notes = data.consistencyNotes ?? [];
+  const blockers = data.blockers ?? [];
+  const checklist = data.userChecklist;
   const verdictNotPass = latestVerdict && latestVerdict.verdict !== 'pass';
 
   const copyText = [
     data.finalSummary,
+    ...(checklist
+      ? [
+          '',
+          'Daftar Cek:',
+          `- Siap render: ${checklist.readyToRender ? 'ya' : 'belum'}`,
+          `- Siap upload manual: ${checklist.readyForManualUpload ? 'ya' : 'belum'}`,
+          `- Alasan: ${checklist.reason}`,
+        ]
+      : []),
     '',
     'Catatan Konsistensi Lintas Agent:',
     ...notes.map((n) => `- ${n}`),
@@ -65,6 +76,27 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
         </div>
       )}
 
+      {data.decision === 'blocked' && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-rose-500/40 bg-rose-950/60 px-4 py-3 text-xs text-rose-100"
+        >
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
+          <div>
+            <p className="font-semibold">Keputusan Orkestrator: Blocked (belum siap)</p>
+            {blockers.length > 0 ? (
+              <ul className="mt-0.5 list-disc pl-4 opacity-90">
+                {blockers.map((b, i) => (
+                  <li key={i}>{b}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-0.5 opacity-90">Penghambat tidak dirinci Orkestrator.</p>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Ringkasan QC Akhir */}
       <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -84,6 +116,19 @@ export const SummaryView: React.FC<SummaryViewProps> = ({
         <p className="text-sm leading-relaxed text-slate-200 whitespace-pre-line">
           {data.finalSummary}
         </p>
+
+        {checklist && (
+          <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2.5 text-xs leading-relaxed text-slate-300">
+            <p className="font-semibold text-slate-100">Daftar Cek</p>
+            <ul className="mt-1 list-disc pl-4">
+              <li>Siap render: {checklist.readyToRender ? 'ya' : 'belum'}</li>
+              <li>
+                Siap upload manual: {checklist.readyForManualUpload ? 'ya' : 'belum'}
+              </li>
+              <li>Alasan: {checklist.reason}</li>
+            </ul>
+          </div>
+        )}
       </div>
 
       {/* Catatan Konsistensi */}

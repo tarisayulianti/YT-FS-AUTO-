@@ -73,6 +73,30 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
   const [localExtracting, setLocalExtracting] = useState(false);
   const [localErrorMsg, setLocalErrorMsg] = useState<string | null>(null);
   const [localSuccessMsg, setLocalSuccessMsg] = useState<string | null>(null);
+  const [imagePreviewUrls, setImagePreviewUrls] = useState<string[]>([]);
+  const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
+
+  // Pratinjau file terpilih (lokal saja, tidak diunggah). URL objek
+  // dibersihkan tiap pilihan berubah / komponen ditutup.
+  useEffect(() => {
+    if (typeof URL.createObjectURL !== 'function') {
+      setImagePreviewUrls([]);
+      return;
+    }
+    const urls = imageFiles.map((f) => URL.createObjectURL(f));
+    setImagePreviewUrls(urls);
+    return () => urls.forEach((u) => URL.revokeObjectURL(u));
+  }, [imageFiles]);
+
+  useEffect(() => {
+    if (!videoFile || typeof URL.createObjectURL !== 'function') {
+      setVideoPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(videoFile);
+    setVideoPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [videoFile]);
 
   const localExtractAbortRef = useRef<AbortController | null>(null);
   const extractingActiveRef = useRef(false);
@@ -80,7 +104,14 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
 
   const analyzing = localExtracting || styleTask.status === 'running';
   const errorMsg = localErrorMsg ?? styleTask.error ?? null;
-  const successMsg = localSuccessMsg ?? styleTask.statusMessage ?? null;
+  const progressMsg =
+    styleTask.status === 'running'
+      ? (styleTask.statusMessage ??
+        'Menunggu analisis gaya di server… (job berjalan, aman lewat tunnel).')
+      : null;
+  const successMsg =
+    localSuccessMsg ??
+    (styleTask.status === 'running' ? null : (styleTask.statusMessage ?? null));
 
   const styleConfig =
     state.modelConfigs.find((c) => c.agentId === 'style_analyst') ??
@@ -92,6 +123,33 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
 
   const activeRefCount = state.styleReferences.filter((r) => r.status !== 'failed').length;
   const canAddMoreRefs = activeRefCount < MAX_REFERENCES;
+
+  // Alasan tombol "Analisis & Simpan Profil Gaya" nonaktif — ditampilkan
+  // di sebelah tombol supaya jelas apa yang kurang.
+  const descriptionTrimmedLength = descriptionText.trim().length;
+  const inputMissingReason: string | null =
+    refType === 'youtube_link' && !youtubeUrl.trim()
+      ? 'Isi URL YouTube dulu.'
+      : refType === 'youtube_link' && !isValidYoutubeUrl(youtubeUrl.trim())
+        ? 'URL YouTube belum valid — pakai link youtube.com atau youtu.be.'
+        : refType === 'description' && descriptionTrimmedLength < 15
+          ? 'Isi deskripsi gaya dulu — lihat penghitung karakter di bawah kolom deskripsi.'
+          : refType === 'upload_images' &&
+              (imageFiles.length < MAX_IMAGES_MIN || imageFiles.length > MAX_IMAGES_MAX)
+            ? `Pilih ${MAX_IMAGES_MIN}–${MAX_IMAGES_MAX} gambar dulu (baru ${imageFiles.length} terpilih).`
+            : refType === 'upload_video' && !videoFile
+              ? 'Pilih file video dulu.'
+              : refType === 'upload_video' &&
+                  videoFile !== null &&
+                  videoFile.size > MAX_VIDEO_MB * 1024 * 1024
+                ? `Video kegedean — maks ${MAX_VIDEO_MB} MB, file lo ${(videoFile.size / (1024 * 1024)).toFixed(1)} MB.`
+                : null;
+  const analyzeDisabledReason: string | null = !canAddMoreRefs
+    ? `Maks ${MAX_REFERENCES} referensi tercapai — hapus satu referensi lama dulu.`
+    : missingImageCapability
+      ? 'Provider aktif tidak mendukung gambar — pilih Deskripsi Manual atau ganti provider Analis Gaya.'
+      : inputMissingReason;
+  const analyzeDisabled = analyzing || analyzeDisabledReason !== null;
 
   // Pembatalan otomatis saat unmount hanya berlaku untuk ekstraksi frame lokal browser;
   // panggilan analyzeStyle di server tetap berjalan di AgentTaskProvider agar hasil tersimpan.
@@ -213,7 +271,7 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
         };
       } else {
         if (!videoFile) {
-          throw new Error('Pilih file video dari komputer Anda terlebih dahulu.');
+          throw new Error('Pilih file video dari komputer lo dulu.');
         }
         if (videoFile.size > MAX_VIDEO_MB * 1024 * 1024) {
           throw new Error(`Ukuran video melebihi batas maksimal ${MAX_VIDEO_MB} MB.`);
@@ -304,7 +362,7 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setLocalSuccessMsg('Ekstraksi referensi gaya dibatalkan oleh pengguna.');
+        setLocalSuccessMsg('Ekstraksi referensi gaya dibatalkan.');
       } else {
         setLocalErrorMsg(
           err instanceof Error ? err.message : 'Gagal menganalisis referensi gaya.'
@@ -324,13 +382,18 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
       <div className="space-y-2">
         <div className="flex items-center gap-1.5">
           <span id={refGroupLabelId} className="text-xs font-medium text-slate-200">
-            Sumber Referensi ({activeRefCount}/{MAX_REFERENCES})
+            Sumber Referensi
           </span>
           <Tooltip
-            text="Pilih cara memasukkan referensi gaya. Jika browser gagal mendekode video, gunakan 3-8 screenshot atau deskripsi manual."
+            text="Pilih satu cara memasukkan referensi gaya. Jika browser gagal membaca video, pakai 3-8 screenshot atau deskripsi manual."
             label="Panduan Sumber Referensi"
+            showLabel
           />
         </div>
+        <p className="text-[11px] leading-relaxed text-slate-400">
+          Pilih satu cara saja per analisis. Yang paling gampang: Deskripsi Manual —
+          lo cukup nulis ciri gaya yang lo suka.
+        </p>
 
         <div
           role="radiogroup"
@@ -386,7 +449,14 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
               >
                 <Icon className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" aria-hidden="true" />
                 <div>
-                  <p className="text-xs font-semibold">{label(item.id)}</p>
+                  <p className="text-xs font-semibold">
+                    {label(item.id)}{' '}
+                    {active && (
+                      <span className="rounded-full bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold text-sky-200">
+                        ✓ Aktif
+                      </span>
+                    )}
+                  </p>
                   <p className="text-[11px] text-slate-400">{item.hint}</p>
                 </div>
               </button>
@@ -400,8 +470,8 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
         <div className="space-y-3">
           <div className="rounded-lg border border-sky-500/30 bg-sky-950/40 px-3 py-2 text-xs text-sky-100">
             {styleConfig.providerId === 'gemini'
-              ? 'Provider aktif (Gemini) menerima URL YouTube secara langsung untuk dianalisis. Anda juga dapat menambahkan catatan ciri visual pada kolom deskripsi di bawah.'
-              : `Provider aktif (${label(styleConfig.providerId)}) tidak memproses isi video YouTube secara langsung. Sertakan catatan ciri visual pada kolom deskripsi di bawah, unggah 3–8 screenshot, atau alihkan Analis Gaya Visual ke Gemini.`}
+              ? 'AI aktif lo (Gemini) bisa membaca URL YouTube langsung. Lo juga bisa nambah catatan ciri visual di kolom deskripsi bawah.'
+              : `AI aktif lo (${label(styleConfig.providerId)}) nggak membaca isi video YouTube langsung. Tulis catatan ciri visual di kolom deskripsi bawah, unggah 3–8 screenshot, atau ganti Analis Gaya Visual ke Gemini di Pengaturan Model.`}
           </div>
           <div>
             <label htmlFor={ytInputId} className="block text-xs font-medium text-slate-200 mb-1.5">
@@ -416,6 +486,21 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
               placeholder="https://www.youtube.com/watch?v=..."
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus-visible:outline-none"
             />
+            <div
+              aria-label="Area pratinjau link YouTube"
+              className="mt-2 rounded-xl border border-dashed border-slate-800 bg-slate-950/50 px-4 py-5 text-center text-[11px] leading-relaxed text-slate-400"
+            >
+              {youtubeUrl.trim() ? (
+                <>
+                  Link terisi:{' '}
+                  <span className="font-medium text-slate-200 break-all">{youtubeUrl.trim()}</span>
+                  <br />
+                  Video-nya sendiri tidak dimuat sebagai pratinjau di sini.
+                </>
+              ) : (
+                'Pratinjau muncul setelah lo isi link YouTube di atas.'
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -432,15 +517,44 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
             <input
               id={videoInputId}
               type="file"
-              accept="video/*"
+              accept="video/mp4,video/webm,video/quicktime,.mov"
               disabled={analyzing}
               onChange={(e) => setVideoFile(e.target.files?.[0] ?? null)}
               className="block w-full text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-slate-700 file:bg-slate-900 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-200 hover:file:bg-slate-800"
             />
+            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+              Format yang diterima: MP4, WebM, atau MOV, maks {MAX_VIDEO_MB} MB. File
+              diproses di browser lo, tidak diunggah mentah ke server. Paling enak:
+              klip pendek maksimal 2 menit (analisis mengambil sampel 120 detik
+              pertama), vertikal 9:16 kalau buat Shorts, resolusi bebas asal teks dan
+              wajah terbaca jelas.
+            </p>
+            {!videoFile && (
+              <div
+                aria-label="Area pratinjau video"
+                className="mt-2 rounded-xl border border-dashed border-slate-800 bg-slate-950/50 px-4 py-5 text-center text-[11px] leading-relaxed text-slate-400"
+              >
+                Pratinjau muncul setelah lo memilih file video.
+              </div>
+            )}
             {videoFile && (
-              <p className="mt-1.5 text-xs text-slate-400 font-mono tabular-nums">
-                Terpilih: {videoFile.name} ({(videoFile.size / (1024 * 1024)).toFixed(2)} MB)
-              </p>
+              <div className="mt-2 space-y-2">
+                <p className="text-xs text-slate-300 tabular-nums">
+                  Terpilih: <span className="font-medium text-slate-100">{videoFile.name}</span>{' '}
+                  ({(videoFile.size / (1024 * 1024)).toFixed(2)} MB)
+                </p>
+                {videoPreviewUrl && (
+                  <video
+                    src={videoPreviewUrl}
+                    controls
+                    muted
+                    playsInline
+                    preload="metadata"
+                    aria-label={`Pratinjau video terpilih ${videoFile.name}`}
+                    className="max-h-56 w-full rounded-xl border border-slate-800 bg-black object-contain"
+                  />
+                )}
+              </div>
             )}
           </div>
 
@@ -505,16 +619,53 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
           <input
             id={imagesInputId}
             type="file"
-            accept="image/*"
+            accept="image/jpeg,image/png,image/webp"
             multiple
             disabled={analyzing}
             onChange={(e) => setImageFiles(Array.from(e.target.files ?? []))}
             className="block w-full text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-slate-700 file:bg-slate-900 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-200 hover:file:bg-slate-800"
           />
+          <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+            Format yang diterima: JPG, PNG, atau WebP. Kenapa {MAX_IMAGES_MIN}–{MAX_IMAGES_MAX}{' '}
+            screenshot? Biar AI bisa lihat pola gayanya dari beberapa adegan, bukan cuma
+            satu gambar. Urutan prioritasnya: 1) hook/awal video, 2) adegan tengah
+            yang paling khas, 3) penutup, lalu adegan lain yang beda komposisinya.
+            Gambar diperkecil ke maks 768 px dan tidak disimpan permanen.
+          </p>
+          {imageFiles.length === 0 && (
+            <div
+              aria-label="Area pratinjau gambar"
+              className="mt-2 rounded-xl border border-dashed border-slate-800 bg-slate-950/50 px-4 py-5 text-center text-[11px] leading-relaxed text-slate-400"
+            >
+              Pratinjau muncul setelah lo memilih gambar.
+            </div>
+          )}
           {imageFiles.length > 0 && (
-            <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
-              {imageFiles.length} gambar terpilih (akan diperkecil ke maks 768 px dan tidak disimpan permanen).
-            </p>
+            <div className="mt-2 space-y-2">
+              <p role="status" className="text-xs tabular-nums text-slate-300">
+                {imageFiles.length >= MAX_IMAGES_MIN && imageFiles.length <= MAX_IMAGES_MAX
+                  ? `✓ ${imageFiles.length} gambar terpilih — cukup buat dianalisis.`
+                  : imageFiles.length < MAX_IMAGES_MIN
+                    ? `${imageFiles.length} gambar terpilih — kurang ${MAX_IMAGES_MIN - imageFiles.length} lagi (minimal ${MAX_IMAGES_MIN}).`
+                    : `${imageFiles.length} gambar terpilih — kebanyakan, maks ${MAX_IMAGES_MAX}. Kurangi dulu.`}
+              </p>
+              {imagePreviewUrls.length > 0 && (
+                <ul className="flex flex-wrap gap-2" aria-label="Pratinjau gambar terpilih">
+                  {imageFiles.map((file, idx) => (
+                    <li key={`${file.name}-${idx}`} className="w-20">
+                      <img
+                        src={imagePreviewUrls[idx]}
+                        alt={`Pratinjau ${file.name}`}
+                        className="h-20 w-20 rounded-lg border border-slate-800 object-cover"
+                      />
+                      <p className="mt-1 truncate text-[10px] text-slate-400" title={file.name}>
+                        {file.name}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -527,18 +678,54 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
         </label>
         <textarea
           id={descInputId}
-          rows={compact ? 2 : 3}
+          rows={compact ? 3 : 4}
           maxLength={MAX_PASTE_CHARS}
           value={descriptionText}
           onChange={(e) => setDescriptionText(e.target.value)}
-          placeholder="Contoh: Video edukasi vertikal tempo cepat, cut setiap 2-3 detik, teks putih tebal dengan bayangan gelap di tengah layar, latar B-roll sinematik bernuansa biru gelap."
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus-visible:outline-none"
+          placeholder="Tulis ciri gayanya: format, warna, teks, tempo potongan…"
+          aria-describedby={`${descInputId}-counter`}
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus-visible:outline-none"
         />
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+          <p
+            id={`${descInputId}-counter`}
+            className={`text-[11px] tabular-nums ${
+              refType === 'description' && descriptionTrimmedLength < 15
+                ? 'text-amber-200'
+                : 'text-slate-400'
+            }`}
+          >
+            {refType === 'description'
+              ? descriptionTrimmedLength < 15
+                ? `${descriptionTrimmedLength}/15 karakter minimal — kurang ${15 - descriptionTrimmedLength} lagi.`
+                : `✓ ${descriptionTrimmedLength} karakter — cukup buat dianalisis.`
+              : `${descriptionTrimmedLength} karakter (opsional di mode ini).`}
+          </p>
+          {descriptionText.trim().length === 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setDescriptionText(
+                  'Shorts drama vertikal 9:16, close-up wajah di kafe malam, cahaya hangat dari samping, cut tiap 2-3 detik, teks putih tebal di tengah bawah, hook teks besar di 3 detik pertama, musik piano pelan.'
+                )
+              }
+              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-sky-500/50 hover:text-sky-200"
+            >
+              Pakai contoh deskripsi ini
+            </button>
+          )}
+        </div>
+        <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+          Contoh deskripsi yang bagus nyebut: format video, warna/cahaya, gaya teks,
+          tempo potongan, dan hook-nya — kayak contoh di tombol atas.
+        </p>
       </div>
 
       <div>
         <label htmlFor={noteInputId} className="block text-xs font-medium text-slate-200 mb-1.5">
-          Bagian yang Ingin Ditiru / Link Sumber (Opsional)
+          {refType === 'youtube_link'
+            ? 'Catatan Visual / Bagian yang Mau Ditiru (Opsional)'
+            : 'Bagian yang Mau Ditiru / Link Sumber (Opsional)'}
         </label>
         <input
           id={noteInputId}
@@ -546,7 +733,11 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
           maxLength={1000}
           value={note}
           onChange={(e) => setNote(e.target.value)}
-          placeholder="Contoh: Fokus pada ritme hook 3 detik pertama, atau link TikTok/kreator sumber"
+          placeholder={
+            refType === 'youtube_link'
+              ? 'Contoh: hook di awal video'
+              : 'Contoh: hook awal / link sumber'
+          }
           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus-visible:outline-none"
         />
       </div>
@@ -556,7 +747,7 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
           role="alert"
           className="rounded-xl border border-amber-500/40 bg-amber-950/45 px-4 py-3 text-xs text-amber-100 leading-relaxed"
         >
-          Provider aktif untuk Analis Gaya Visual ({label(styleConfig.providerId)}) tidak mendukung input Gambar/Frame. Pilih tab Deskripsi Manual atau alihkan Analis Gaya Visual ke Gemini, OpenRouter, Nous Portal, atau APInex di Pengaturan Model sebelum menganalisis video/gambar.
+          AI aktif lo buat Analis Gaya Visual ({label(styleConfig.providerId)}) nggak bisa membaca gambar/frame. Pilih Deskripsi Manual, atau ganti Analis Gaya Visual ke Gemini, OpenRouter, atau Nous Portal di Pengaturan Model dulu.
         </div>
       )}
 
@@ -566,6 +757,16 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
           className="rounded-xl border border-rose-500/40 bg-rose-950/60 px-4 py-3 text-xs text-rose-200"
         >
           {errorMsg}
+        </div>
+      )}
+
+      {progressMsg && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-950/50 px-4 py-3 text-xs text-sky-100"
+        >
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+          <span>{progressMsg}</span>
         </div>
       )}
 
@@ -581,8 +782,22 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="text-xs text-slate-400">
-          Menggunakan agent Analis Gaya Visual ({label(styleConfig.providerId)} ·{' '}
-          <span className="font-mono">{styleConfig.model}</span>)
+          Dianalisis AI Analis Gaya Visual.{' '}
+          <details className="inline-block align-middle">
+            <summary className="inline cursor-pointer text-[11px] font-medium text-sky-300 hover:text-sky-200">
+              Detail model
+            </summary>
+            <span className="mt-1 block max-w-full text-[11px] leading-relaxed text-slate-400 sm:max-w-xs">
+              Provider: {label(styleConfig.providerId)} · Model:
+              {/* Nama model satu baris utuh di baris sendiri — tidak terbelah
+                  di tengah kata di HP; kalau kepanjangan, geser menyamping. */}
+              <span className="block max-w-full overflow-x-auto whitespace-nowrap font-mono text-slate-200">
+                {styleConfig.model}
+              </span>
+              Itu nama teknis AI yang membaca referensi lo — bisa lo ganti di tab Pengaturan
+              Model.
+            </span>
+          </details>
         </span>
         <div className="flex flex-wrap items-center gap-2">
           {analyzing && (
@@ -597,9 +812,10 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
           )}
           <button
             type="button"
-            disabled={analyzing || !canAddMoreRefs || missingImageCapability}
+            disabled={analyzeDisabled}
+            title={analyzeDisabledReason ?? undefined}
             onClick={(e) => void handleAnalyzeSubmit(e)}
-            className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 transition-colors"
+            className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 transition-colors"
           >
             {analyzing ? (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -608,6 +824,11 @@ export const StyleReferenceAnalyzerForm: React.FC<StyleReferenceAnalyzerFormProp
             )}
             <span>{analyzing ? 'Menganalisis Gaya...' : 'Analisis & Simpan Profil Gaya'}</span>
           </button>
+          {analyzeDisabled && !analyzing && analyzeDisabledReason && (
+            <span role="status" className="max-w-xs text-xs leading-relaxed text-amber-200">
+              Belum bisa dianalisis: {analyzeDisabledReason}
+            </span>
+          )}
         </div>
       </div>
     </div>

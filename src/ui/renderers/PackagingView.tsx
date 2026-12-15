@@ -23,6 +23,11 @@ export const PackagingView: React.FC<PackagingViewProps> = ({
 
   return (
     <div className="space-y-5">
+      {data.episodeLabel && (
+        <p className="text-xs font-medium text-sky-300">
+          Label episode/seri: {data.episodeLabel}
+        </p>
+      )}
       {/* 5 Pilihan Judul */}
       <div className="space-y-2.5">
         <div className="flex items-center gap-2">
@@ -105,6 +110,12 @@ export const PackagingView: React.FC<PackagingViewProps> = ({
                   <span className="font-medium text-slate-400">Elemen Visual: </span>
                   {thumb.visualElements}
                 </p>
+                {thumb.actorFace && (
+                  <p className="text-xs leading-relaxed text-slate-300">
+                    <span className="font-medium text-slate-400">Wajah aktor: </span>
+                    {thumb.actorFace}
+                  </p>
+                )}
                 <p className="text-xs text-slate-300">
                   <span className="font-medium text-slate-400">Warna: </span>
                   {thumb.colors}

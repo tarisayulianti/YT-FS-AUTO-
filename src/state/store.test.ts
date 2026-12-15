@@ -13,6 +13,7 @@ import {
 import { isPipelineLocked, runPipeline } from '../agents/pipeline';
 import { DEFAULT_KNOWLEDGE } from '../knowledge/blocks';
 import { DEFAULT_MODEL_CONFIGS } from './defaults';
+import { mergeKnowledgeBlocks } from './persistence';
 import {
   appReducer,
   buildDefaultState,
@@ -238,6 +239,46 @@ test('APPLY_ALL_MOCK_PRESET mengatur 8 agent & TTS ke mock sambil menjaga model 
   assert.equal(backToOpenRouter.ttsConfig?.model, 'openai/gpt-4o-mini-tts');
 });
 
+test('AUDIT-D6: SET_LAST_AUDIT menyimpan hasil lama ke riwayat lengkap dengan video + tanggal', () => {
+  const initial = buildDefaultState();
+  const videos1 = [
+    { title: 'Video Satu', summary: 'ringkasan satu', platform: 'youtube_shorts' as const, date: '2026-12-09' },
+  ];
+  const afterFirst = appReducer(initial, {
+    type: 'SET_LAST_AUDIT',
+    result: {
+      agentId: 'compliance',
+      model: 'mock-sim-v1',
+      latencyMs: 1,
+      output: { findings: [], perVideo: [], variationScore: 90 },
+    },
+    videos: videos1,
+  });
+  assert.equal(afterFirst.auditHistory?.length, 1);
+  assert.equal(afterFirst.auditHistory?.[0].videos[0].title, 'Video Satu');
+  assert.equal(afterFirst.auditHistory?.[0].videos[0].date, '2026-12-09');
+  assert.ok(afterFirst.auditHistory?.[0].createdAt.startsWith('20'));
+
+  const videos2 = [
+    { title: 'Video Dua', summary: 'ringkasan dua', platform: 'youtube_shorts' as const, date: '2026-12-10' },
+  ];
+  const afterSecond = appReducer(afterFirst, {
+    type: 'SET_LAST_AUDIT',
+    result: {
+      agentId: 'compliance',
+      model: 'mock-sim-v1',
+      latencyMs: 1,
+      output: { findings: [], perVideo: [], variationScore: 80 },
+    },
+    videos: videos2,
+  });
+  // Hasil pertama TIDAK tertimpa tanpa jejak: masih ada di riwayat.
+  assert.equal(afterSecond.auditHistory?.length, 2);
+  assert.equal(afterSecond.auditHistory?.[0].videos[0].title, 'Video Dua');
+  assert.equal(afterSecond.auditHistory?.[1].videos[0].title, 'Video Satu');
+  assert.equal(afterSecond.lastAudit?.output, afterSecond.auditHistory?.[0].result.output);
+});
+
 test('elevenlabs hanya sah untuk TTS (ditolak untuk agent LLM) dan APPLY_ALL_MOCK_PRESET tetap mengatur TTS ke mock', () => {
   // ProviderIdSchema & AgentModelConfigSchema menolak elevenlabs
   assert.equal(ProviderIdSchema.safeParse('elevenlabs').success, false);
@@ -250,7 +291,7 @@ test('elevenlabs hanya sah untuk TTS (ditolak untuk agent LLM) dan APPLY_ALL_MOC
   // TtsConfigSchema menerima elevenlabs
   const ttsParsed = TtsConfigSchema.safeParse({
     providerId: 'elevenlabs',
-    model: 'eleven_multilingual_v2',
+    model: 'eleven_v4',
     voice: 'zvwdXkM826FoslKWg6qW',
     format: 'mp3',
   });
@@ -262,7 +303,7 @@ test('elevenlabs hanya sah untuk TTS (ditolak untuk agent LLM) dan APPLY_ALL_MOC
     type: 'UPDATE_TTS_CONFIG',
     patch: {
       providerId: 'elevenlabs',
-      model: 'eleven_multilingual_v2',
+      model: 'eleven_v4',
       voice: 'zvwdXkM826FoslKWg6qW',
       format: 'mp3',
     },
@@ -275,3 +316,68 @@ test('elevenlabs hanya sah untuk TTS (ditolak untuk agent LLM) dan APPLY_ALL_MOC
   );
 });
 
+
+test('Batch A item 8: tambah & hapus blok pengetahuan; blok bawaan yang dihapus tidak bangkit lagi saat merge', () => {
+  const initial = buildDefaultState();
+  assert.equal(initial.knowledge.length, DEFAULT_KNOWLEDGE.length);
+
+  const custom = {
+    id: 'custom-1',
+    group: 'qualityRules' as const,
+    title: 'Aturan hook baru',
+    content: 'Hook harus menyebut konflik di 3 detik pertama.',
+    verifiedAt: '2026-12-11',
+    certainty: 'house_rule' as const,
+  };
+  let state = appReducer(initial, { type: 'ADD_KNOWLEDGE_BLOCK', block: custom });
+  assert.equal(state.knowledge.length, DEFAULT_KNOWLEDGE.length + 1);
+  assert.ok(state.knowledge.some((b) => b.id === 'custom-1'));
+
+  state = appReducer(state, { type: 'DELETE_KNOWLEDGE_BLOCK', id: 'custom-1' });
+  assert.equal(state.knowledge.length, DEFAULT_KNOWLEDGE.length);
+  assert.equal(state.knowledge.some((b) => b.id === 'custom-1'), false);
+
+  // Hapus satu blok bawaan: masuk tombstone dan merge tidak menghidupkannya lagi.
+  state = appReducer(state, { type: 'DELETE_KNOWLEDGE_BLOCK', id: 'yt_shorts' });
+  assert.equal(state.knowledge.some((b) => b.id === 'yt_shorts'), false);
+  assert.ok((state.deletedKnowledgeBlockIds ?? []).includes('yt_shorts'));
+  const merged = mergeKnowledgeBlocks(
+    state.knowledge,
+    DEFAULT_KNOWLEDGE,
+    state.deletedKnowledgeBlockIds ?? []
+  );
+  assert.equal(merged.some((b) => b.id === 'yt_shorts'), false);
+  assert.equal(merged.length, DEFAULT_KNOWLEDGE.length - 1);
+
+  // Blok bawaan lain tetap ditambahkan kembali oleh merge bila hilang tanpa tombstone.
+  const withoutOne = state.knowledge.filter((b) => b.id !== 'tt_fyp');
+  const merged2 = mergeKnowledgeBlocks(withoutOne, DEFAULT_KNOWLEDGE, []);
+  assert.ok(merged2.some((b) => b.id === 'tt_fyp'));
+});
+
+test('PENYATUAN: SET_ALL_MODEL_CONFIGS menerapkan 3 state sekaligus dan snapshot undo memulihkan ketiganya', () => {
+  const initial = buildDefaultState();
+  const snapshot = {
+    configs: initial.modelConfigs,
+    ttsConfig: initial.ttsConfig!,
+    productionModelConfigs: initial.productionModelConfigs!,
+  };
+  const applied = appReducer(initial, {
+    type: 'SET_ALL_MODEL_CONFIGS',
+    configs: initial.modelConfigs.map((c) => ({ ...c, providerId: 'mock' as const, model: 'mock-sim-v1' })),
+    ttsConfig: { ...snapshot.ttsConfig, providerId: 'mock' as const },
+    productionModelConfigs: snapshot.productionModelConfigs.map((c) => ({ ...c, providerId: 'mock' as const })),
+  });
+  assert.ok(applied.modelConfigs.every((c) => c.providerId === 'mock'));
+  assert.equal(applied.ttsConfig?.providerId, 'mock');
+  assert.ok(applied.productionModelConfigs?.every((c) => c.providerId === 'mock'));
+  const undone = appReducer(applied, {
+    type: 'SET_ALL_MODEL_CONFIGS',
+    configs: snapshot.configs,
+    ttsConfig: snapshot.ttsConfig,
+    productionModelConfigs: snapshot.productionModelConfigs,
+  });
+  assert.deepEqual(undone.modelConfigs, snapshot.configs);
+  assert.deepEqual(undone.ttsConfig, snapshot.ttsConfig);
+  assert.deepEqual(undone.productionModelConfigs, snapshot.productionModelConfigs);
+});

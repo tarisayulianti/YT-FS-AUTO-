@@ -4,6 +4,7 @@ import type { PackagingOutput } from '../../../shared/agentSchemas';
 import { HISTORY_MAX } from '../../../shared/constants';
 import type { HistoryEntry } from '../../../shared/schemas';
 import { label } from '../../config/labels';
+import { formatProfileLabel } from '../../../shared/profileLabel';
 import { StatusBadge } from './StatusBadge';
 import { Tooltip } from './Tooltip';
 
@@ -43,7 +44,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
       {entries.length === 0 ? (
         <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/50 p-4 text-xs text-slate-400">
-          Belum ada riwayat paket video tersimpan. Jalankan pipeline pertama Anda di Studio Video.
+          Belum ada riwayat paket video tersimpan. Jalankan pipeline pertama Anda di Rencana Video.
         </div>
       ) : (
         <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
@@ -92,6 +93,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                     </p>
                     <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-400 tabular-nums">
                       <span>{label(entry.input.targetPlatform)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {formatProfileLabel(entry.profileLabel ?? entry.input.profileLabel)}
+                      </span>
                       <span aria-hidden="true">·</span>
                       <span>{entry.createdAt.slice(0, 10)}</span>
                       {lastVerdict && (

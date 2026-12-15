@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import React, { useId, useRef } from 'react';
 import { Tooltip } from './Tooltip';
 
 export interface SelectOption {
@@ -33,6 +33,7 @@ export const SelectField: React.FC<SelectFieldProps> = ({
 }) => {
   const selectId = useId();
   const customId = useId();
+  const focusedAtRef = useRef(0);
   const normalizedOptions: SelectOption[] = options.map((opt) =>
     typeof opt === 'string' ? { value: opt, label: opt } : opt
   );
@@ -48,9 +49,25 @@ export const SelectField: React.FC<SelectFieldProps> = ({
       <select
         id={selectId}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onFocus={() => {
+          focusedAtRef.current = Date.now();
+        }}
+        onClick={(e) => {
+          // Klik opsi yang sudah terpilih tidak memicu onChange dan di
+          // sebagian browser daftarnya tidak menutup. Klik kedua (setelah
+          // daftar terbuka) menutupnya lewat blur. Klik pertama yang baru
+          // membuka daftar tidak di-blur.
+          if (Date.now() - focusedAtRef.current > 300) {
+            e.currentTarget.blur();
+          }
+        }}
+        onChange={(e) => {
+          onChange(e.target.value);
+          e.currentTarget.blur();
+        }}
         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
       >
+        {value === '' && <option value="">— Pilih —</option>}
         {normalizedOptions.map((opt) => (
           <option key={opt.value} value={opt.value}>
             {opt.label}

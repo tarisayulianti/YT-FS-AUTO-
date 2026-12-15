@@ -2,7 +2,8 @@ import React from 'react';
 import { CheckCircle2, Settings2 } from 'lucide-react';
 import type { ChannelProfile, Platform, StyleProfile } from '../../../shared/schemas';
 import { label } from '../../config/labels';
-import { useStore } from '../../state/store';
+import { contentModeLabel } from '../../../shared/contentMode';
+import { activeProfileStatus, useStore } from '../../state/store';
 
 export function resolveProfileFieldLabel(value: string, custom?: string): string {
   if (value === 'Lainnya' && custom && custom.trim().length > 0) {
@@ -49,9 +50,14 @@ export const ActiveChannelSummary: React.FC<ActiveChannelSummaryProps> = ({
   currentPlatformOverride,
 }) => {
   const { state, dispatch } = useStore();
-  const { profile, profileConfigured, styleProfiles } = state;
+  // Profil + status dari sumber yang sama dengan banner + header niche:
+  // workspace channel AKTIF (bukan cerminan lama).
+  const profileStatus = activeProfileStatus(state);
+  const { profile } = profileStatus;
+  const profileConfigured = profileStatus.configured;
+  const { styleProfiles } = state;
 
-  const nicheText = resolveProfileFieldLabel(profile.niche, profile.customNiche);
+  const nicheText = profileStatus.nicheLabel;
   const languageText = resolveProfileFieldLabel(profile.language, profile.customLanguage);
   const toneText = resolveProfileFieldLabel(profile.tone, profile.customTone);
   const durationText = resolveProfileFieldLabel(
@@ -79,7 +85,9 @@ export const ActiveChannelSummary: React.FC<ActiveChannelSummaryProps> = ({
           <span>
             {profileConfigured
               ? 'Konteks Channel Aktif dari Setup Channel'
-              : 'Konteks Channel Standar (Belum Disimpan di Setup Channel)'}
+              : profileStatus.hasProfile
+                ? 'Profil Channel Belum Disimpan di Setup Channel'
+                : 'Belum Ada Profil Channel — buat di Setup Channel dulu'}
           </span>
         </div>
         <button
@@ -93,6 +101,18 @@ export const ActiveChannelSummary: React.FC<ActiveChannelSummaryProps> = ({
       </div>
 
       <dl className="grid gap-x-4 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3 text-[11px]">
+        <div>
+          <dt className="inline text-slate-400">Profil Channel: </dt>
+          <dd className="inline font-medium text-slate-100">
+            {profileStatus.profileName}
+          </dd>
+        </div>
+        <div>
+          <dt className="inline text-slate-400">Mode Konten: </dt>
+          <dd className="inline font-medium text-slate-100">
+            {contentModeLabel(profile.contentMode)}
+          </dd>
+        </div>
         <div>
           <dt className="inline text-slate-400">Niche: </dt>
           <dd className="inline font-medium text-slate-100">{nicheText}</dd>

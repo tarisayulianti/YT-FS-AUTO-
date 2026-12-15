@@ -1,9 +1,33 @@
 import type { StyleAnalystOutput } from '../shared/agentSchemas';
 import type { StyleAnalyzeRequest, StyleAnalyzeResponse } from '../shared/api';
 import type { StyleProfile } from '../shared/schemas';
+import {
+  STYLE_YOUTUBE_ANALYSIS_TIMEOUT_MS,
+  TIMEOUT_LIMIT_MS,
+} from '../shared/constants';
 import { runAgent } from './agentRunner';
 import type { LLMMediaItem } from './providers/types';
 import { AppApiError } from './validation';
+import {
+  classifyYoutubeUrl,
+  resolveYoutubeChannelToLatestVideo,
+} from './youtubeChannel';
+
+/**
+ * Config lama di browser bisa masih 20-150 detik. Analisis video YouTube
+ * diberi lantai server 240 detik; pilihan user yang lebih lama dihormati
+ * sampai batas global. Referensi non-YouTube tidak diubah.
+ */
+export function resolveStyleAnalysisTimeoutMs(
+  configuredTimeoutMs: number,
+  referenceType: StyleAnalyzeRequest['reference']['referenceType']
+): number {
+  if (referenceType !== 'youtube_link') return configuredTimeoutMs;
+  return Math.min(
+    TIMEOUT_LIMIT_MS,
+    Math.max(configuredTimeoutMs, STYLE_YOUTUBE_ANALYSIS_TIMEOUT_MS)
+  );
+}
 
 /**
  * Menganalisis tepat satu referensi gaya (FR-06):
@@ -18,6 +42,7 @@ export async function analyzeReference(
 ): Promise<StyleAnalyzeResponse> {
   const ref = req.reference;
   const media: LLMMediaItem[] = [];
+  let channelNote: string | undefined;
 
   if (ref.referenceType === 'youtube_link') {
     if (!ref.youtubeUrl) {
@@ -27,7 +52,17 @@ export async function analyzeReference(
         'URL YouTube wajib diisi untuk referensi bertipe link YouTube.'
       );
     }
-    media.push({ type: 'youtube_url', ref: ref.youtubeUrl });
+    if (classifyYoutubeUrl(ref.youtubeUrl).kind === 'channel') {
+      // Gemini hanya menerima URL video; link channel diselesaikan dulu
+      // jadi video terbaru channel itu (server-side, tanpa kunci API).
+      const resolved = await resolveYoutubeChannelToLatestVideo(ref.youtubeUrl, {
+        signal: options.signal,
+      });
+      media.push({ type: 'youtube_url', ref: resolved.videoUrl });
+      channelNote = `Link yang ditempel adalah channel ${resolved.channelUrl}; yang dianalisis adalah video terbaru dari channel tersebut: ${resolved.videoUrl}.`;
+    } else {
+      media.push({ type: 'youtube_url', ref: ref.youtubeUrl });
+    }
   } else if (ref.referenceType === 'upload_video') {
     if (!ref.framesBase64 || ref.framesBase64.length === 0) {
       throw new AppApiError(
@@ -74,7 +109,7 @@ export async function analyzeReference(
     referenceType: ref.referenceType,
     youtubeUrl: ref.youtubeUrl,
     descriptionText: ref.descriptionText,
-    note: ref.note,
+    note: [ref.note, channelNote].filter(Boolean).join(' ').slice(0, 1000) || undefined,
     localMetrics: ref.localMetrics,
     frameCountProvided: ref.framesBase64?.length ?? 0,
     imageCountProvided: ref.imagesBase64?.length ?? 0,
@@ -90,6 +125,7 @@ export async function analyzeReference(
       config: {
         ...req.config,
         agentId: 'style_analyst',
+        timeoutMs: resolveStyleAnalysisTimeoutMs(req.config.timeoutMs, ref.referenceType),
       },
     },
     { media, signal: options.signal }
@@ -114,6 +150,7 @@ export async function analyzeReference(
         confidence:
           ref.localMetrics.denseFrameCount >= 12 ? 'medium' : mergedAttributes.rhythm.confidence,
         source: 'local_metric',
+        evidenceType: 'local_metric',
       };
     }
 
@@ -125,6 +162,7 @@ export async function analyzeReference(
         },
         confidence: 'medium',
         source: 'local_metric',
+        evidenceType: 'local_metric',
       };
     }
   }
@@ -134,6 +172,9 @@ export async function analyzeReference(
     name: parsedOut.suggestedName || `Profil Gaya (${ref.referenceId})`,
     referenceIds: [ref.referenceId],
     weights: { [ref.referenceId]: 1 },
+    oneLineSummary: channelNote
+      ? `${channelNote} ${parsedOut.oneLineSummary}`
+      : parsedOut.oneLineSummary,
     attributes: mergedAttributes,
     edited: false,
   };

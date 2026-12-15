@@ -12,22 +12,41 @@ import type {
   StyleProfile,
 } from '../../../shared/schemas';
 import { label } from '../../config/labels';
-import { useStore } from '../../state/store';
+import { firstChannelProfileId, useStore } from '../../state/store';
+import {
+  filterByActiveProfile,
+  formatProfileLabel,
+} from '../../../shared/profileLabel';
 import { mergeProfiles, type StyleAttributeKey } from '../../style/mergeProfiles';
 import { Card } from '../components/Card';
+import { PurposeBanner } from '../components/PurposeBanner';
+import { TechDetails } from '../components/TechDetails';
 import { StatusBadge } from '../components/StatusBadge';
 import { StyleReferenceAnalyzerForm } from '../components/StyleReferenceAnalyzerForm';
 import { StyleProfileView } from '../renderers/StyleProfileView';
 
 export const StyleReferences: React.FC = () => {
   const { state, dispatch } = useStore();
+  // Cache gaya hanya milik profil aktif (lama tanpa label: profil pertama).
+  const visibleStyleProfiles = filterByActiveProfile(
+    state.styleProfiles,
+    (sp) => sp.profileLabel,
+    state.activeChannelProfileId,
+    firstChannelProfileId(state)
+  );
+  const visibleStyleReferences = filterByActiveProfile(
+    state.styleReferences,
+    (ref) => ref.profileLabel,
+    state.activeChannelProfileId,
+    firstChannelProfileId(state)
+  );
 
   // Editor & Merge state
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
-    () => state.styleProfiles[0]?.id ?? ''
+    () => visibleStyleProfiles[0]?.id ?? ''
   );
   const [nameDraft, setNameDraft] = useState<string>(
-    () => state.styleProfiles[0]?.name ?? ''
+    () => visibleStyleProfiles[0]?.name ?? ''
   );
   const [nameError, setNameError] = useState<string | null>(null);
   const [editorMsg, setEditorMsg] = useState<string | null>(null);
@@ -39,8 +58,8 @@ export const StyleReferences: React.FC = () => {
   const [mergeSuccess, setMergeSuccess] = useState<string | null>(null);
 
   const selectedProfile =
-    state.styleProfiles.find((p) => p.id === selectedProfileId) ??
-    state.styleProfiles[0];
+    visibleStyleProfiles.find((p) => p.id === selectedProfileId) ??
+    visibleStyleProfiles[0];
 
   useEffect(() => {
     if (selectedProfile) {
@@ -59,11 +78,11 @@ export const StyleReferences: React.FC = () => {
   const sourceProfilesForSelected = useMemo(() => {
     if (!selectedProfile) return [];
     return Object.keys(selectedProfile.weights)
-      .map((id) => state.styleProfiles.find((p) => p.id === id))
+      .map((id) => visibleStyleProfiles.find((p) => p.id === id))
       .filter((p): p is StyleProfile => Boolean(p && p.id !== selectedProfile.id));
-  }, [selectedProfile, state.styleProfiles]);
+  }, [selectedProfile, visibleStyleProfiles]);
 
-  const activeRefCount = state.styleReferences.filter((r) => r.status !== 'failed').length;
+  const activeRefCount = visibleStyleReferences.filter((r) => r.status !== 'failed').length;
 
   const handleUpdateProfileAttributes = (
     profile: StyleProfile,
@@ -151,7 +170,7 @@ export const StyleReferences: React.FC = () => {
   const handleMerge = () => {
     setMergeError(null);
     setMergeSuccess(null);
-    const chosen = state.styleProfiles.filter((p) => mergeSelectedIds.includes(p.id));
+    const chosen = visibleStyleProfiles.filter((p) => mergeSelectedIds.includes(p.id));
     if (chosen.length < 2) {
       setMergeError('Pilih minimal 2 Profil Gaya untuk digabungkan secara berbobot.');
       return;
@@ -171,6 +190,49 @@ export const StyleReferences: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <p role="status" className="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-2.5 text-xs leading-relaxed text-slate-300">
+        Status: <strong>{visibleStyleProfiles.length} profil gaya</strong> (butuh minimal 1
+        buat lanjut) · <strong>{activeRefCount} dari maks {MAX_REFERENCES} sumber tersimpan</strong>{' '}
+        (batas simpan saja, bukan syarat lanjut).
+      </p>
+      <PurposeBanner
+        step={3}
+        tabLabel="Referensi Gaya"
+        groupLabel="Persiapan · langkah 3 dari 5"
+        title="Simpan contoh gaya video yang lo suka."
+        doText={
+          <>
+            Lo cuma perlu <b className="text-slate-100">tambah satu referensi</b> di bawah —
+            contoh video atau gambar yang gayanya lo suka. Aplikasi yang menganalisis ciri
+            visualnya (warna, tulisan, tempo potongan), lo nggak perlu ngerti teknisnya.
+          </>
+        }
+        doneWhen="sudah ada minimal satu profil gaya tersimpan di bawah."
+        primaryAction={
+          <span className="inline-flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={visibleStyleProfiles.length === 0}
+              title={
+                visibleStyleProfiles.length === 0
+                  ? 'Tambah 1 profil gaya dulu di form bawah.'
+                  : undefined
+              }
+              onClick={() => dispatch({ type: 'SET_SCREEN', screen: 'ideas' })}
+              className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-6 py-3 text-sm font-bold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 transition-colors"
+            >
+              {visibleStyleProfiles.length === 0
+                ? 'Belum ada gaya — Lanjut ke Ide & Kalender →'
+                : 'Sudah pilih gaya? Lanjut ke Ide & Kalender →'}
+            </button>
+            {visibleStyleProfiles.length === 0 && (
+              <span role="status" className="max-w-xs text-xs leading-relaxed text-amber-200">
+                Belum bisa lanjut: tambah 1 profil gaya dulu lewat form di bawah.
+              </span>
+            )}
+          </span>
+        }
+      />
       {/* Peringatan Prinsip Inspirasi Gaya */}
       <div
         role="alert"
@@ -184,10 +246,18 @@ export const StyleReferences: React.FC = () => {
 
       {/* Form Tambah & Analisis Referensi */}
       <Card
-        title={`Tambah Referensi Gaya (${activeRefCount}/${MAX_REFERENCES})`}
-        description="Analisis gaya dari deskripsi manual, gambar/screenshot, link YouTube, atau file video lokal (diproses langsung di browser Anda)."
+        title="Tambah Referensi Gaya"
+        description="Analisis gaya dari deskripsi manual, gambar/screenshot, link YouTube, atau file video lokal (diproses langsung di browser lo)."
         tooltip="File video tidak pernah diunggah mentah ke server; browser hanya mengekstrak metrik lokal dan 8-12 key frame ringkas."
       >
+        <div className="mb-4 rounded-xl border border-sky-500/30 bg-sky-950/30 px-4 py-3 text-xs leading-relaxed text-sky-100">
+          <p className="font-semibold">Habis lo klik “Analisis &amp; Simpan Profil Gaya”, apa yang terjadi?</p>
+          <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-sky-100/90">
+            <li>AI membaca referensi lo dan mengambil ciri gayanya saja: warna, ritme potongan, gaya teks, hook, komposisi.</li>
+            <li>Hasilnya jadi <b>Profil Gaya</b> di daftar bawah — bisa lo ganti nama, edit, hapus, atau jadikan gaya bawaan channel.</li>
+            <li>Profil itu kepakai di Rencana Video biar visual episode lo konsisten. File asli referensi nggak disimpan.</li>
+          </ol>
+        </div>
         <StyleReferenceAnalyzerForm
           onProfileCreated={(created) => {
             setSelectedProfileId(created.id);
@@ -197,14 +267,15 @@ export const StyleReferences: React.FC = () => {
       </Card>
 
       {/* Daftar Referensi Sumber */}
-      {state.styleReferences.length > 0 && (
+      {visibleStyleReferences.length > 0 && (
+        <TechDetails summary="Lihat daftar sumber referensi">
         <Card
           title="Daftar Sumber Referensi Tersimpan"
-          description="Menyimpan riwayat ringkas sumber referensi (maksimal 5) tanpa menyimpan file video atau gambar biner."
+          description="Riwayat ringkas sumber referensi lo, tanpa menyimpan file video atau gambar aslinya."
           tooltip="Menghapus sumber referensi di sini tidak menghapus Profil Gaya yang sudah jadi, tetapi memberi ruang untuk menganalisis sumber baru."
         >
           <div className="divide-y divide-slate-800/80">
-            {state.styleReferences.map((ref) => (
+            {visibleStyleReferences.map((ref) => (
               <div
                 key={ref.id}
                 className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
@@ -231,24 +302,53 @@ export const StyleReferences: React.FC = () => {
             ))}
           </div>
         </Card>
+        </TechDetails>
       )}
 
       {/* Editor Profil Gaya Tersimpan */}
       <Card
-        title={`Profil Gaya Tersimpan (${state.styleProfiles.length})`}
-        description="Pilih Profil Gaya untuk meninjau, mengganti nama, memilih sumber per atribut (untuk hasil gabungan), mengabaikan atribut tertentu, atau mengedit manual."
+        title="Profil Gaya Tersimpan"
+        description="Pilih Profil Gaya buat lo tinjau, ganti nama, pilih sumber per atribut (buat hasil gabungan), abaikan atribut tertentu, atau edit manual."
         tooltip="Setiap perubahan langsung memperbarui Profil Gaya dan menandainya sebagai hasil edit manual."
       >
-        {state.styleProfiles.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 p-5 text-center text-xs text-slate-400">
-            Belum ada Profil Gaya. Analisis referensi pertama Anda melalui form di atas.
+        {visibleStyleProfiles.length === 0 ? (
+          <div className="space-y-3">
+            <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 p-5 text-center text-xs text-slate-400">
+              Belum ada Profil Gaya. Analisis referensi pertama lo lewat form di atas —
+              hasilnya bakal muncul di sini, kurang lebih kayak contoh di bawah ini.
+            </div>
+            <div
+              aria-label="Contoh profil gaya yang sudah jadi (contoh saja, belum tersimpan)"
+              className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-xs"
+            >
+              <p className="flex flex-wrap items-center gap-2">
+                <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                  [CONTOH]
+                </span>
+                <span className="font-semibold text-slate-100">Drama Kafe Malam</span>
+                <span className="text-slate-400">contoh saja, belum tersimpan</span>
+              </p>
+              <p className="mt-1.5 leading-relaxed text-slate-300">
+                Shorts drama vertikal, close-up wajah, cahaya hangat, teks besar di hook
+                3 detik pertama.
+              </p>
+              <ul className="mt-2 grid gap-1.5 text-slate-400 sm:grid-cols-2">
+                <li><b className="text-slate-200">Ritme:</b> cut tiap 2–3 detik</li>
+                <li><b className="text-slate-200">Warna:</b> hangat, cokelat-oranye, kontras lembut</li>
+                <li><b className="text-slate-200">Teks di layar:</b> putih tebal, tengah bawah</li>
+                <li><b className="text-slate-200">Hook:</b> wajah kaget + teks pertanyaan besar</li>
+              </ul>
+            </div>
           </div>
         ) : (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap gap-2">
-                {state.styleProfiles.map((sp) => {
+                {visibleStyleProfiles.map((sp) => {
                   const active = selectedProfile?.id === sp.id;
+                  const isChannelDefault =
+                    state.profile.visualStyle.mode === 'reference' &&
+                    state.profile.visualStyle.defaultStyleProfileId === sp.id;
                   return (
                     <button
                       key={sp.id}
@@ -263,7 +363,9 @@ export const StyleReferences: React.FC = () => {
                           : 'border-slate-700 bg-slate-950 text-slate-300 hover:text-white'
                       }`}
                     >
-                      {sp.name}
+                      {sp.name} · {formatProfileLabel(sp.profileLabel)}
+                      {active && ' ✓ Dipilih'}
+                      {isChannelDefault && ' ★ Gaya bawaan'}
                     </button>
                   );
                 })}
@@ -332,29 +434,52 @@ export const StyleReferences: React.FC = () => {
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      dispatch({
-                        type: 'SET_PROFILE',
-                        profile: {
-                          ...state.profile,
-                          visualStyle: {
-                            ...state.profile.visualStyle,
-                            mode: 'reference',
-                            defaultStyleProfileId: selectedProfile.id,
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        state.profile.visualStyle.mode === 'reference' &&
+                        state.profile.visualStyle.defaultStyleProfileId === selectedProfile.id
+                      }
+                      title={
+                        state.profile.visualStyle.mode === 'reference' &&
+                        state.profile.visualStyle.defaultStyleProfileId === selectedProfile.id
+                          ? 'Profil ini sudah jadi gaya bawaan channel.'
+                          : undefined
+                      }
+                      onClick={() => {
+                        dispatch({
+                          type: 'SET_PROFILE',
+                          profile: {
+                            ...state.profile,
+                            visualStyle: {
+                              ...state.profile.visualStyle,
+                              mode: 'reference',
+                              defaultStyleProfileId: selectedProfile.id,
+                            },
                           },
-                        },
-                      });
-                      setEditorMsg(
-                        `"${selectedProfile.name}" ditetapkan sebagai gaya visual bawaan channel.`
-                      );
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
-                  >
-                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Jadikan Gaya Bawaan Channel</span>
-                  </button>
+                        });
+                        setEditorMsg(
+                          `"${selectedProfile.name}" ditetapkan sebagai gaya visual bawaan channel.`
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-60"
+                    >
+                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {state.profile.visualStyle.mode === 'reference' &&
+                        state.profile.visualStyle.defaultStyleProfileId === selectedProfile.id
+                          ? '✓ Sudah Gaya Bawaan Channel'
+                          : 'Jadikan Gaya Bawaan Channel'}
+                      </span>
+                    </button>
+                    {state.profile.visualStyle.mode === 'reference' &&
+                      state.profile.visualStyle.defaultStyleProfileId === selectedProfile.id && (
+                        <span className="text-[11px] text-slate-400">
+                          Profil ini sudah aktif sebagai gaya bawaan.
+                        </span>
+                      )}
+                  </span>
                 </div>
 
                 {editorMsg && (
@@ -379,13 +504,14 @@ export const StyleReferences: React.FC = () => {
                           return `${sp.name} (${Math.round(w * 100)}%)`;
                         })
                         .join(' · ')}{' '}
-                      — Anda dapat mengganti sumber per atribut melalui dropdown &quot;Otomatis / Ambil dari&quot; di setiap kartu atribut.
+                      — Lo bisa ganti sumber per atribut lewat dropdown &quot;Otomatis / Ambil dari&quot; di setiap kartu atribut.
                     </p>
                   </div>
                 )}
 
                 <StyleProfileView
                   attributes={selectedProfile.attributes}
+                  oneLineSummary={selectedProfile.oneLineSummary}
                   edited={selectedProfile.edited}
                   ignoredAttributes={selectedProfile.ignoredAttributes}
                   selectedSources={selectedProfile.selectedSources}
@@ -412,15 +538,16 @@ export const StyleReferences: React.FC = () => {
       </Card>
 
       {/* Gabung Beberapa Profil Gaya secara Berbobot (FR-06) */}
-      {state.styleProfiles.length >= 2 && (
+      {visibleStyleProfiles.length >= 2 && (
+        <TechDetails summary="Gabung profil gaya">
         <Card
-          title="Gabung Profil Gaya Berbobot (Sintesis Deterministik)"
-          description="Pilih 2 atau lebih Profil Gaya dan atur bobot masing-masing untuk menciptakan gaya baru hasil sintesis."
-          tooltip="Penggabungan dilakukan secara deterministik di kode: angka dihitung rata-rata berbobot, warna digabung teratas, dan atribut teks mengikuti bobot tertinggi."
+          title="Gabung Profil Gaya"
+          description="Pilih 2 atau lebih Profil Gaya dan atur bobotnya (seberapa besar pengaruh tiap profil) buat bikin gaya baru hasil gabungan."
+          tooltip="Penggabungan dihitung langsung di aplikasi: angka dihitung rata-rata berbobot, warna digabung yang teratas, dan atribut teks mengikuti bobot tertinggi."
         >
           <div className="space-y-4">
             <div className="space-y-2">
-              {state.styleProfiles.map((sp) => {
+              {visibleStyleProfiles.map((sp) => {
                 const checked = mergeSelectedIds.includes(sp.id);
                 const weight = mergeWeights[sp.id] ?? 50;
                 return (
@@ -444,7 +571,7 @@ export const StyleReferences: React.FC = () => {
                           htmlFor={`weight-${sp.id}`}
                           className="text-xs text-slate-400 font-mono tabular-nums"
                         >
-                          Bobot: {weight}
+                          Bobot: {weight}%
                         </label>
                         <input
                           id={`weight-${sp.id}`}
@@ -504,16 +631,43 @@ export const StyleReferences: React.FC = () => {
               <button
                 type="button"
                 disabled={mergeSelectedIds.length < 2}
+                title={
+                  mergeSelectedIds.length < 2
+                    ? 'Pilih minimal 2 profil dulu.'
+                    : undefined
+                }
                 onClick={handleMerge}
-                className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
               >
                 <Combine className="h-4 w-4" aria-hidden="true" />
                 <span>Gabungkan ({mergeSelectedIds.length} terpilih)</span>
               </button>
+              {mergeSelectedIds.length < 2 && (
+                <span role="status" className="max-w-xs text-xs leading-relaxed text-amber-200">
+                  Belum bisa digabung: pilih minimal 2 profil dulu (baru{' '}
+                  {mergeSelectedIds.length} terpilih).
+                </span>
+              )}
             </div>
           </div>
         </Card>
+        </TechDetails>
       )}
+      <TechDetails summary="Lihat detail teknis">
+        <div className="space-y-2 text-xs leading-relaxed text-slate-400">
+          <p>
+            Referensi gaya dianalisis jadi aturan visual: palet warna, font subtitle, posisi
+            teks, ritme potongan, dan jenis transisi. Aturan ini dikirim ke Pengarah Visual
+            tiap produksi. Referensi hanya jadi inspirasi abstrak — naskah, suara, dan isi
+            video kreator lain tidak ditiru.
+          </p>
+          <p>
+            Dua jalur analisis: deskripsi manual dibaca AI dari teks lo; gambar/video/link
+            dianalisis dari frame + metrik lokal browser (file asli tidak diunggah mentah).
+            Profil gabungan bisa lo tinjau, gabung ulang, edit, atau hapus kapan saja.
+          </p>
+        </div>
+      </TechDetails>
     </div>
   );
 };

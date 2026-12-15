@@ -1,20 +1,21 @@
 import type { ProviderId } from '../../shared/schemas';
 import type { ProviderStatus } from '../../shared/api';
-import { getEnv, getProviderModelPolicy } from '../config';
-import { apinexProvider } from './apinex';
+import { getEnv, getProviderModelPolicy, providerConnectionSource } from '../config';
+import { isConnectableProviderId, isProviderDisabled } from '../providerKeys';
+import { claudeLoginProvider, getClaudeLoginStatus, refreshClaudeLoginStatus } from './claudeLogin';
 import { customProvider } from './custom';
 import { geminiProvider } from './gemini';
 import { mockProvider } from './mock';
 import { nousProvider } from './nous';
-import { openrouterProvider } from './openrouter';
+import { getLastOpenRouterTest, openrouterProvider } from './openrouter';
 import type { LLMProvider } from './types';
 
 const PROVIDERS: Record<ProviderId, LLMProvider> = {
   mock: mockProvider,
   gemini: geminiProvider,
+  'claude-login': claudeLoginProvider,
   openrouter: openrouterProvider,
   nous: nousProvider,
-  apinex: apinexProvider,
   custom: customProvider,
 };
 
@@ -22,7 +23,8 @@ export function getProvider(id: ProviderId): LLMProvider | undefined {
   return PROVIDERS[id];
 }
 
-export function listStatus(): ProviderStatus[] {
+export async function listStatus(): Promise<ProviderStatus[]> {
+  await refreshClaudeLoginStatus();
   const env = getEnv();
   return (Object.values(PROVIDERS) as LLMProvider[]).map((provider) => {
     let keyDetected = false;
@@ -32,16 +34,36 @@ export function listStatus(): ProviderStatus[] {
     }
     if (provider.id === 'openrouter') keyDetected = env.openrouterApiKey.length > 0;
     if (provider.id === 'nous') keyDetected = provider.isAvailable();
-    if (provider.id === 'apinex') keyDetected = env.apinexApiKey.length > 0;
     if (provider.id === 'custom') keyDetected = env.customApiKey.length > 0;
+    if (provider.id === 'claude-login') {
+      keyDetected = getClaudeLoginStatus().state === 'connected';
+    }
 
     return {
       id: provider.id,
+      connectionSource:
+        provider.id === 'mock'
+          ? 'mock'
+          : provider.id === 'claude-login'
+            ? getClaudeLoginStatus().state === 'connected'
+              ? 'login'
+              : 'none'
+          : isConnectableProviderId(provider.id)
+            ? providerConnectionSource(provider.id)
+            : env.customApiKey.length > 0
+              ? 'server'
+              : 'none',
       name: provider.name,
       keyDetected,
       available: provider.isAvailable(),
       tested: provider.isTested(),
-      statusNote: provider.statusNote(),
+      ...(provider.id === 'openrouter' && getLastOpenRouterTest()
+        ? { lastTest: getLastOpenRouterTest() }
+        : {}),
+      statusNote:
+        isConnectableProviderId(provider.id) && isProviderDisabled(provider.id)
+          ? 'Diputus dari app. Kunci server tidak dipakai; klik Sambungkan ulang di layar Koneksi untuk menghidupkannya lagi.'
+          : provider.statusNote(),
       capabilities: { ...provider.capabilities },
       modelPolicy: getProviderModelPolicy(provider.id, env),
     };

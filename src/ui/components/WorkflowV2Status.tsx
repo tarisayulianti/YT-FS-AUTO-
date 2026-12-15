@@ -1,5 +1,7 @@
 import React from 'react';
 import {
+  isWorkflowV2FullyPassed,
+  workflowV2PassCount,
   type WorkflowStepV2,
   type WorkflowStepStatusV2,
 } from '../../../shared/workflowV2';
@@ -71,7 +73,8 @@ export const WorkflowV2Status: React.FC<WorkflowV2StatusProps> = ({ steps }) => 
           Orkestrasi Workflow v2 ({steps.length} Langkah)
         </h3>
         <span className="text-[11px] font-mono text-slate-400">
-          {steps.filter((s) => s.status === 'pass').length} / {steps.length} Selesai
+          {workflowV2PassCount(steps)} / {steps.length} Pass
+          {isWorkflowV2FullyPassed(steps) ? ' — semua langkah lulus' : ''}
         </span>
       </div>
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -88,7 +91,9 @@ export const WorkflowV2Status: React.FC<WorkflowV2StatusProps> = ({ steps }) => 
                 {step.name}
               </p>
               {step.detail && (
-                <p className="text-[10px] text-slate-400 truncate">{step.detail}</p>
+                <p className="text-[10px] text-slate-400 truncate" title={step.detail}>
+                  {step.detail}
+                </p>
               )}
             </div>
             <div className="shrink-0">{getBadge(step.status)}</div>

@@ -8,6 +8,7 @@ export interface CardProps {
   headerAction?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
+  id?: string;
 }
 
 export const Card: React.FC<CardProps> = ({
@@ -17,9 +18,11 @@ export const Card: React.FC<CardProps> = ({
   headerAction,
   children,
   className = '',
+  id,
 }) => {
   return (
     <section
+      id={id}
       className={`rounded-xl border border-slate-800 bg-slate-900/90 p-5 ${className}`}
     >
       {(title || headerAction) && (
@@ -30,7 +33,7 @@ export const Card: React.FC<CardProps> = ({
                 <h2 className="text-base font-semibold tracking-tight text-slate-100">
                   {title}
                 </h2>
-                {tooltip && <Tooltip text={tooltip} label={`Panduan ${title}`} />}
+                {tooltip && <Tooltip text={tooltip} label={`Panduan ${title}`} showLabel />}
               </div>
             )}
             {description && (

@@ -13,7 +13,7 @@ import { AccessibleDialog } from './AccessibleDialog';
 export interface AutoConfigModalProps {
   plan: AutoConfigPlan | null;
   onClose: () => void;
-  onApply: (selectedAgentIds: AgentId[]) => void;
+  onApply: (selectedAgentIds: AgentId[], applyExtraChanges: boolean) => void;
 }
 
 function formatCostLabel(item: AgentAutoRecommendation): string {
@@ -41,6 +41,7 @@ export const AutoConfigModal: React.FC<AutoConfigModalProps> = ({
   onApply,
 }) => {
   const [selectedMap, setSelectedMap] = useState<Partial<Record<AgentId, boolean>>>({});
+  const [applyExtra, setApplyExtra] = useState(true);
 
   useEffect(() => {
     if (!plan) {
@@ -52,6 +53,7 @@ export const AutoConfigModal: React.FC<AutoConfigModalProps> = ({
       next[item.agentId] = item.changed;
     }
     setSelectedMap(next);
+    setApplyExtra(true);
   }, [plan]);
 
   const selectedIds = useMemo(() => {
@@ -63,13 +65,14 @@ export const AutoConfigModal: React.FC<AutoConfigModalProps> = ({
 
   if (!plan) {
     return (
-      <AccessibleDialog open={false} ariaLabel="Pratinjau Auto-Konfigurasi Model" onClose={onClose}>
+      <AccessibleDialog open={false} ariaLabel="Pratinjau Atur 8 Agent Sekaligus" onClose={onClose}>
         {null}
       </AccessibleDialog>
     );
   }
 
   const tierInfo = AUTO_CONFIG_TIERS.find((t) => t.id === plan.tier);
+  const planTitle = plan.title ?? tierInfo?.title ?? plan.tier;
   const changedCount = plan.items.filter((i) => i.changed).length;
 
   const selectAll = () => {
@@ -91,7 +94,7 @@ export const AutoConfigModal: React.FC<AutoConfigModalProps> = ({
   return (
     <AccessibleDialog
       open={Boolean(plan)}
-      ariaLabel={`Pratinjau Auto-Konfigurasi Mode ${tierInfo?.title ?? plan.tier}`}
+      ariaLabel={`Pratinjau Atur 8 Agent Sekaligus: ${planTitle}`}
       onClose={onClose}
     >
       <div className="flex max-h-[90vh] w-full max-w-5xl flex-col rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
@@ -99,7 +102,7 @@ export const AutoConfigModal: React.FC<AutoConfigModalProps> = ({
         <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-4 py-3.5 sm:px-5">
           <div className="min-w-0">
             <h2 className="text-base font-semibold tracking-tight text-slate-100">
-              Pratinjau Auto-Konfigurasi · {tierInfo?.title ?? plan.tier}
+              Pratinjau · {planTitle}
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-300">{plan.summary}</p>
             <p className="mt-1 text-[11px] text-slate-400">
@@ -305,6 +308,39 @@ export const AutoConfigModal: React.FC<AutoConfigModalProps> = ({
           </div>
         </div>
 
+        {plan.extraChanges.length > 0 && (
+          <div className="border-t border-slate-800 px-4 py-3 sm:px-5">
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+              <input
+                type="checkbox"
+                checked={applyExtra}
+                onChange={(e) => setApplyExtra(e.target.checked)}
+                className="h-4 w-4 accent-sky-400"
+              />
+              <span>Ikut ubah suara &amp; produksi di bawah ini</span>
+            </label>
+            <ul className="mt-2 space-y-1.5 text-[11px]">
+              {plan.extraChanges.map((extra) => (
+                <li
+                  key={extra.label}
+                  className={extra.changed ? 'text-slate-200' : 'text-slate-500'}
+                >
+                  <strong>{extra.label}:</strong>{' '}
+                  {extra.changed ? (
+                    <>
+                      <span className="[overflow-wrap:anywhere]">{extra.previous}</span>
+                      {' → '}
+                      <span className="[overflow-wrap:anywhere] text-sky-200">{extra.next}</span>
+                    </>
+                  ) : (
+                    <span>tetap ({extra.previous})</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {/* Footer Modal */}
         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-800 px-4 py-3 sm:px-5">
           <button
@@ -317,7 +353,7 @@ export const AutoConfigModal: React.FC<AutoConfigModalProps> = ({
           <button
             type="button"
             disabled={selectedIds.length === 0}
-            onClick={() => onApply(selectedIds)}
+            onClick={() => onApply(selectedIds, applyExtra)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
           >
             <Check className="h-3.5 w-3.5" aria-hidden="true" />

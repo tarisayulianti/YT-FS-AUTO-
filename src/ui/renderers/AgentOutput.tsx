@@ -13,7 +13,12 @@ import {
   type StyleAnalystOutput,
   type VisualOutput,
 } from '../../../shared/agentSchemas';
-import type { AgentResult, ComplianceVerdict } from '../../../shared/schemas';
+import type {
+  AgentResult,
+  ComplianceVerdict,
+  Platform,
+} from '../../../shared/schemas';
+import { ResearchResultSchema } from '../../../shared/researchContext';
 import { label } from '../../config/labels';
 import { safeExternalUrl } from '../../utils/safeUrl';
 import { JsonViewer } from '../components/JsonViewer';
@@ -73,6 +78,13 @@ export interface AgentOutputProps {
   selectedTitleIndex?: number;
   onSelectTitle?: (index: number) => void;
   onSelectIdeaForVideo?: (ideaTitle: string) => void;
+  researchCalendarContext?: {
+    postingFrequency?: string;
+    customPostingFrequency?: string;
+    platform: Platform;
+  };
+  targetPlatform?: Platform;
+  targetDuration?: string;
   complianceSkipped?: boolean;
   latestVerdict?: ComplianceVerdict;
   runStatus?: string;
@@ -86,6 +98,9 @@ export const AgentOutput: React.FC<AgentOutputProps> = ({
   selectedTitleIndex,
   onSelectTitle,
   onSelectIdeaForVideo,
+  researchCalendarContext,
+  targetPlatform,
+  targetDuration,
   complianceSkipped,
   latestVerdict,
   runStatus,
@@ -97,7 +112,12 @@ export const AgentOutput: React.FC<AgentOutputProps> = ({
 
   const renderBody = () => {
     const schemaId = schemaIdFor(result.agentId, mode);
-    const parsed = OUTPUT_SCHEMAS[schemaId].safeParse(result.output);
+    // Hasil Periset lama (nicheMap teks, calendar model) tetap terbaca
+    // lewat skema simpan toleran; output baru divalidasi ketat di server.
+    const parsed =
+      result.agentId === 'researcher'
+        ? ResearchResultSchema.safeParse(result.output)
+        : OUTPUT_SCHEMAS[schemaId].safeParse(result.output);
     if (!parsed.success) {
       const issueSummary = parsed.error.issues
         .slice(0, 3)
@@ -129,6 +149,7 @@ export const AgentOutput: React.FC<AgentOutputProps> = ({
           <ResearchView
             data={out as ResearcherOutput}
             onSelectIdeaForVideo={onSelectIdeaForVideo}
+            calendarContext={researchCalendarContext}
           />
         );
       case 'scriptwriter':
@@ -137,10 +158,17 @@ export const AgentOutput: React.FC<AgentOutputProps> = ({
             data={out as ScriptwriterOutput}
             selectedHookIndex={selectedHookIndex}
             onSelectHook={onSelectHook}
+            targetPlatform={targetPlatform}
+            targetDuration={targetDuration}
           />
         );
       case 'visual':
-        return <VisualView data={out as VisualOutput} />;
+        return (
+          <VisualView
+            data={out as VisualOutput}
+            actorReferencePhotos={result.actorReferencePhotos}
+          />
+        );
       case 'packaging':
         return (
           <PackagingView
@@ -172,7 +200,10 @@ export const AgentOutput: React.FC<AgentOutputProps> = ({
               Nama Usulan Profil Gaya:{' '}
               <span className="font-semibold text-slate-100">{styleOut.suggestedName}</span>
             </p>
-            <StyleProfileView attributes={styleOut.attributes} />
+            <StyleProfileView
+              attributes={styleOut.attributes}
+              oneLineSummary={styleOut.oneLineSummary}
+            />
           </div>
         );
       }
@@ -217,8 +248,7 @@ export const AgentOutput: React.FC<AgentOutputProps> = ({
             <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-950/60 px-2 py-0.5 font-medium text-amber-200">
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
-                Fallback dipakai
-                {result.requestedModel ? ` (diminta: ${result.requestedModel})` : ''}
+                Fallback dipakai: diminta {result.requestedModel ?? '-'} → dipakai {result.model}
               </span>
             </span>
           )}
