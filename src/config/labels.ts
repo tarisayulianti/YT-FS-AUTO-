@@ -75,6 +75,7 @@ export const LABELS: Record<string, string> = {
   mock: 'Mock (Simulasi)',
   gemini: 'Google Gemini',
   'claude-login': 'Claude (login)',
+  cloudflare: 'Cloudflare Workers AI',
   openrouter: 'OpenRouter',
   elevenlabs: 'ElevenLabs',
   nous: 'Nous Portal',

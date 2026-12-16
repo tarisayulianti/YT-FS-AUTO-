@@ -450,6 +450,15 @@ export function useModelSettings() {
         return;
       }
       if (kind === 'media') {
+        if (providerId === 'cloudflare') {
+          const res = await testProvider({ providerId: 'cloudflare', model: trimmed });
+          done(
+            'ok',
+            `Model ${trimmed} terhubung (${Math.round(res.latencyMs)} ms): ${res.message}`
+          );
+          void fetchStatus();
+          return;
+        }
         const info = statusData?.providers.find((p) => p.id === providerId);
         if (info && !info.available) {
           done('fail', `Model ${trimmed} gagal: provider ${label(providerId)} belum terhubung.`);

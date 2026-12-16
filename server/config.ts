@@ -1,4 +1,4 @@
-import { CLAUDE_LOGIN_MODELS, MAX_TOKENS_LIMIT, PROVIDER_IDS } from '../shared/constants';
+import { CLAUDE_LOGIN_MODELS, CLOUDFLARE_IMAGE_MODELS, MAX_TOKENS_LIMIT, PROVIDER_IDS } from '../shared/constants';
 import {
   evaluateModelPolicy,
   isPatternFreeModel,
@@ -19,6 +19,12 @@ export interface ServerEnv {
   host: string;
   port: number;
   geminiApiKey: string;
+  /** Base URL proxy Gemini lokal (GEMINI_BASE_URL). Kosong = endpoint resmi Google. */
+  geminiBaseUrl: string;
+  /** Base URL proxy Cloudflare lokal (CLOUDFLARE_BASE_URL). Kosong = provider mati. */
+  cloudflareBaseUrl: string;
+  /** Account ID Cloudflare (CLOUDFLARE_ACCOUNT_ID), bukan rahasia. */
+  cloudflareAccountId: string;
   openrouterApiKey: string;
   openrouterBaseUrl: string;
   nousApiKey: string;
@@ -99,6 +105,45 @@ export function getValidatedOpenRouterBaseUrl(rawUrl: string): string {
   }
   // Fail-closed: return empty string to indicate invalid URL
   return '';
+}
+
+/**
+ * Base URL Gemini yang diizinkan: kosong (endpoint resmi Google) atau proxy
+ * vault lokal http://127.0.0.1:8789 / http://localhost:8789. Proxy lokal
+ * memasang kunci asli dari Secure Vault, app hanya memegang placeholder.
+ * URL lain fail-closed ke kosong (endpoint resmi), placeholder tidak dikirim
+ * ke host asing.
+ */
+export const GEMINI_ALLOWED_BASE_URLS = [
+  'http://127.0.0.1:8789',
+  'http://localhost:8789',
+] as const;
+
+export function getValidatedGeminiBaseUrl(rawUrl: string): string {
+  const normalized = rawUrl.trim().toLowerCase().replace(/\/+$/, '');
+  if (!normalized) return '';
+  return GEMINI_ALLOWED_BASE_URLS.some((allowed) => allowed === normalized)
+    ? normalized
+    : '';
+}
+
+/**
+ * Base URL Cloudflare yang diizinkan: hanya proxy vault lokal
+ * http://127.0.0.1:8791 / http://localhost:8791. Token asli ada di Secure
+ * Vault di balik proxy; app tidak memegang token sama sekali. URL lain
+ * fail-closed ke kosong (provider tidak tersedia).
+ */
+export const CLOUDFLARE_ALLOWED_BASE_URLS = [
+  'http://127.0.0.1:8791',
+  'http://localhost:8791',
+] as const;
+
+export function getValidatedCloudflareBaseUrl(rawUrl: string): string {
+  const normalized = rawUrl.trim().toLowerCase().replace(/\/+$/, '');
+  if (!normalized) return '';
+  return CLOUDFLARE_ALLOWED_BASE_URLS.some((allowed) => allowed === normalized)
+    ? normalized
+    : '';
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -265,6 +310,15 @@ export function getProviderModelPolicy(
       allowFreeModels: false,
     };
   }
+  if (providerId === 'cloudflare') {
+    // Hanya model gambar Workers AI yang adapter-nya benar-benar didukung.
+    return {
+      restricted: true,
+      explicit: true,
+      allowlist: CLOUDFLARE_IMAGE_MODELS.map((m) => m.id),
+      allowFreeModels: false,
+    };
+  }
 
   const explicit = getExplicitAllowlistForProvider(providerId, env);
   if (explicit.length > 0) {
@@ -357,13 +411,22 @@ export function getEnv(): ServerEnv {
   // tidak dihapus/diubah, hanya ditimpa penanda nonaktif server-side.
   const keyUnlessDisabled = (id: ConnectableProviderId, key: string): string =>
     isProviderDisabled(id) ? '' : key;
+  // Proxy vault Gemini lokal: bila GEMINI_BASE_URL menunjuk proxy lokal yang
+  // sah, kunci env adalah placeholder dan kunci app tersimpan TIDAK dipakai,
+  // supaya panggilan benar-benar lewat vault. Tanpa base URL, perilaku lama:
+  // kunci app menang atas env.
+  const geminiBaseUrl = getValidatedGeminiBaseUrl(process.env.GEMINI_BASE_URL ?? '');
+  const envGeminiKey = (process.env.GEMINI_API_KEY ?? '').trim();
   return {
     host: (process.env.HOST ?? '').trim() || '127.0.0.1',
     port: parsePositiveInt(process.env.PORT, 3000),
     geminiApiKey: keyUnlessDisabled(
       'gemini',
-      getStoredProviderKey('gemini') || (process.env.GEMINI_API_KEY ?? '').trim()
+      geminiBaseUrl ? envGeminiKey : getStoredProviderKey('gemini') || envGeminiKey
     ),
+    geminiBaseUrl,
+    cloudflareBaseUrl: getValidatedCloudflareBaseUrl(process.env.CLOUDFLARE_BASE_URL ?? ''),
+    cloudflareAccountId: (process.env.CLOUDFLARE_ACCOUNT_ID ?? '').trim(),
     openrouterApiKey: keyUnlessDisabled(
       'openrouter',
       useStoredOpenRouter ? storedOpenRouterKey : envOpenRouterKey
@@ -433,6 +496,10 @@ export function providerConnectionSource(
   id: ConnectableProviderId
 ): 'app' | 'server' | 'none' | 'disabled' {
   if (isProviderDisabled(id)) return 'disabled';
+  // Proxy vault lokal aktif: sumbernya server, bukan kunci app tersimpan.
+  if (id === 'gemini' && getValidatedGeminiBaseUrl(process.env.GEMINI_BASE_URL ?? '')) {
+    return hasServerProviderKey(id) ? 'server' : 'none';
+  }
   const stored = getStoredProviderKey(id);
   if (stored) return 'app';
   if (hasServerProviderKey(id)) return 'server';

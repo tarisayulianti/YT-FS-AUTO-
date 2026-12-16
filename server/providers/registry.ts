@@ -3,6 +3,7 @@ import type { ProviderStatus } from '../../shared/api';
 import { getEnv, getProviderModelPolicy, providerConnectionSource } from '../config';
 import { isConnectableProviderId, isProviderDisabled } from '../providerKeys';
 import { claudeLoginProvider, getClaudeLoginStatus, refreshClaudeLoginStatus } from './claudeLogin';
+import { cloudflareProvider, isCloudflareConfigured } from './cloudflare';
 import { customProvider } from './custom';
 import { geminiProvider } from './gemini';
 import { mockProvider } from './mock';
@@ -14,6 +15,7 @@ const PROVIDERS: Record<ProviderId, LLMProvider> = {
   mock: mockProvider,
   gemini: geminiProvider,
   'claude-login': claudeLoginProvider,
+  cloudflare: cloudflareProvider,
   openrouter: openrouterProvider,
   nous: nousProvider,
   custom: customProvider,
@@ -38,6 +40,7 @@ export async function listStatus(): Promise<ProviderStatus[]> {
     if (provider.id === 'claude-login') {
       keyDetected = getClaudeLoginStatus().state === 'connected';
     }
+    if (provider.id === 'cloudflare') keyDetected = isCloudflareConfigured();
 
     return {
       id: provider.id,
@@ -47,6 +50,10 @@ export async function listStatus(): Promise<ProviderStatus[]> {
           : provider.id === 'claude-login'
             ? getClaudeLoginStatus().state === 'connected'
               ? 'login'
+              : 'none'
+          : provider.id === 'cloudflare'
+            ? isCloudflareConfigured()
+              ? 'server'
               : 'none'
           : isConnectableProviderId(provider.id)
             ? providerConnectionSource(provider.id)

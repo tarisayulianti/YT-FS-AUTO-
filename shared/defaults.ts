@@ -268,6 +268,10 @@ export function defaultModelForProvider(providerId: ProviderId): string {
       return DEFAULT_MOCK_MODEL;
     case 'claude-login':
       return DEFAULT_CLAUDE_LOGIN_MODEL;
+    case 'cloudflare':
+      // Sama dengan DEFAULT_CLOUDFLARE_IMAGE_MODEL di constants (berkas ini
+      // tidak boleh impor nilai dari constants: circular).
+      return '@cf/leonardo/phoenix-1.0';
     case 'openrouter':
       return DEFAULT_OPENROUTER_MODEL;
     case 'nous':

@@ -1,4 +1,5 @@
 import {
+  CLOUDFLARE_IMAGE_MODELS,
   ELEVENLABS_AUDIO_SLOT_IDS,
   ELEVENLABS_TTS_MODELS,
   type CatalogProviderId,
@@ -49,10 +50,12 @@ export function productionProviders(
 ): { options: ProductionProviderId[]; legacy: boolean } {
   const allowed: ProductionProviderId[] = isAudioSlot(slot.slotId)
     ? ['elevenlabs', 'mock']
-    : ['gemini', 'mock'];
+    : slot.slotId === 'keyframe'
+      ? ['cloudflare', 'gemini', 'mock']
+      : ['gemini', 'mock'];
   const legacy = !allowed.includes(slot.providerId);
   // Config lama (OpenRouter/Nous/Custom) tidak ditawarkan lagi sebagai chip;
-  // panel menampilkannya bermasalah + mengarahkan ke Gemini/Mock.
+  // panel menampilkannya bermasalah + mengarahkan ke provider yang hidup.
   return { legacy, options: allowed };
 }
 
@@ -98,6 +101,13 @@ export function buildPickerOptions(args: {
       id: m.id,
       name: describeModel(providerId, m.id).name,
       isFree: false,
+      thinksFirst: false,
+    }));
+  } else if (providerId === 'cloudflare') {
+    options = CLOUDFLARE_IMAGE_MODELS.map((m) => ({
+      id: m.id,
+      name: m.label,
+      isFree: true,
       thinksFirst: false,
     }));
   } else if (providerId === 'claude-login') {

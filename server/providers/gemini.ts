@@ -17,6 +17,7 @@ import {
 } from './types';
 
 let cachedGeminiApiKey = '';
+let cachedGeminiBaseUrl = '';
 let cachedGeminiClient: GoogleGenAI | null = null;
 let testGeminiClientOverride: GoogleGenAI | null = null;
 
@@ -24,13 +25,16 @@ export function getGeminiClient(apiKey = getEnv().geminiApiKey): GoogleGenAI {
   if (testGeminiClientOverride) {
     return testGeminiClientOverride;
   }
-  if (cachedGeminiClient && cachedGeminiApiKey === apiKey) {
+  const baseUrl = getEnv().geminiBaseUrl;
+  if (cachedGeminiClient && cachedGeminiApiKey === apiKey && cachedGeminiBaseUrl === baseUrl) {
     return cachedGeminiClient;
   }
   cachedGeminiApiKey = apiKey;
+  cachedGeminiBaseUrl = baseUrl;
   cachedGeminiClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
+      ...(baseUrl ? { baseUrl } : {}),
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -45,6 +49,7 @@ export function setGeminiClientForTests(client: GoogleGenAI | null): void {
 
 export function resetGeminiClientCacheForTests(): void {
   cachedGeminiApiKey = '';
+  cachedGeminiBaseUrl = '';
   cachedGeminiClient = null;
   testGeminiClientOverride = null;
 }

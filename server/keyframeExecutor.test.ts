@@ -384,6 +384,113 @@ test('Gambar kunci: Gemini menerima foto inlineData dan meminta modalitas gambar
   assert.match(serialized, /IMAGE/);
 });
 
+test('Gambar kunci: Cloudflare Leonardo 9:16 lewat proxy lokal, FLUX kotak, foto aktor ditolak', async () => {
+  await withEnv(
+    {
+      CLOUDFLARE_BASE_URL: 'http://127.0.0.1:8791',
+      CLOUDFLARE_ACCOUNT_ID: 'akun-uji',
+    },
+    async () => {
+      const jpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9, 9, 9]).toString('base64');
+      let seenUrl = '';
+      let seenBody: Record<string, unknown> = {};
+      const fetchFn = (async (url: unknown, init?: RequestInit) => {
+        seenUrl = String(url);
+        seenBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        // Leonardo membalas JPEG biner mentah; FLUX membalas JSON base64.
+        if (seenUrl.includes('leonardo')) {
+          return new Response(Buffer.from(jpegBase64, 'base64'), {
+            status: 200,
+            headers: { 'Content-Type': 'image/jpeg' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ success: true, result: { image: jpegBase64 } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const leonardo = await generateKeyframe(
+        {
+          providerId: 'cloudflare',
+          model: '@cf/leonardo/phoenix-1.0',
+          shotNo: 1,
+          keyframePrompt: 'kafe malam vertikal tanpa teks',
+          aspectRatio: '9:16',
+          referencePhotos: [],
+        },
+        { fetchFn }
+      );
+      assert.equal(
+        seenUrl,
+        'http://127.0.0.1:8791/client/v4/accounts/akun-uji/ai/run/@cf/leonardo/phoenix-1.0'
+      );
+      assert.equal(seenBody.width, 576);
+      assert.equal(seenBody.height, 1024);
+      assert.match(String(seenBody.prompt), /kafe malam vertikal/);
+      assert.equal(leonardo.mimeType, 'image/jpeg');
+      assert.equal(leonardo.imageBase64, jpegBase64);
+      assert.equal(leonardo.isMock, false);
+
+      await generateKeyframe(
+        {
+          providerId: 'cloudflare',
+          model: '@cf/black-forest-labs/flux-1-schnell',
+          shotNo: 2,
+          keyframePrompt: 'kucing di jendela',
+          aspectRatio: '1:1',
+          referencePhotos: [],
+        },
+        { fetchFn }
+      );
+      assert.equal(seenBody.steps, 4);
+      assert.equal(seenBody.width, undefined);
+
+      // Foto referensi wajah: ditolak jujur sebelum jaringan.
+      await assert.rejects(
+        () =>
+          generateKeyframe(
+            {
+              providerId: 'cloudflare',
+              model: '@cf/leonardo/phoenix-1.0',
+              shotNo: 1,
+              keyframePrompt: 'prompt uji',
+              aspectRatio: '9:16',
+              referencePhotos: [photo],
+            },
+            { fetchFn }
+          ),
+        /tidak menerima foto referensi wajah/
+      );
+      const builtActor = buildKeyframeRequest({
+        plan,
+        shot: plan.shots[0],
+        config: slot({ providerId: 'cloudflare', model: '@cf/leonardo/phoenix-1.0' }),
+        referencePhotos: [photo],
+      });
+      assert.equal(builtActor.ok, false);
+      if (!builtActor.ok) assert.match(builtActor.error, /tidak menerima foto referensi wajah/);
+
+      // Model di luar daftar yang didukung ditolak allowlist server.
+      await assert.rejects(
+        () =>
+          generateKeyframe(
+            {
+              providerId: 'cloudflare',
+              model: '@cf/meta/llama-3.1-8b-instruct',
+              shotNo: 1,
+              keyframePrompt: 'prompt uji',
+              aspectRatio: '9:16',
+              referencePhotos: [],
+            },
+            { fetchFn }
+          ),
+        /allowlist/
+      );
+    }
+  );
+});
+
 test('POST /api/keyframe/generate: mock sukses, slot kosong ditolak belum diatur', async () => {
   resetAuthStateForTests();
   const app = express();

@@ -4,6 +4,7 @@ import type {
   ProductionProviderId,
   ProviderId,
 } from '../../../shared/schemas';
+import { CLOUDFLARE_IMAGE_MODELS, DEFAULT_CLOUDFLARE_IMAGE_MODEL } from '../../../shared/constants';
 import { label } from '../../config/labels';
 import {
   DEFAULT_ELEVENLABS_MODEL_BY_SLOT,
@@ -51,8 +52,21 @@ export const ProductionDetail: React.FC<{
   const warnings: string[] = [];
   if (legacy) {
     warnings.push(
-      `Provider lama ${label(slot.providerId)} sudah dihapus dan tidak akan dipanggil. Pilih Gemini atau Mock di atas.`
+      `Provider lama ${label(slot.providerId)} sudah dihapus dan tidak akan dipanggil. Pilih provider di atas.`
     );
+  }
+  if (slot.providerId === 'cloudflare') {
+    warnings.push(
+      'Cloudflare gratis (kuota harian) tapi tidak menerima foto referensi wajah aktor — shot beraktor pakai Gemini. FLUX Schnell keluarannya kotak 1:1; Leonardo mengikuti rasio rencana.'
+    );
+    if (
+      slot.model.trim() &&
+      !CLOUDFLARE_IMAGE_MODELS.some((m) => m.id === slot.model.trim())
+    ) {
+      warnings.push(
+        `Model "${slot.model.trim()}" tidak didukung Cloudflare di app ini. Pilih dari daftar model di bawah.`
+      );
+    }
   }
   if (slot.slotId === 'image_to_video') {
     warnings.push('Belum ada eksekutor — konfigurasi saja, belum bisa dipakai.');
@@ -118,9 +132,11 @@ export const ProductionDetail: React.FC<{
                 ] ?? '')
               : next === 'mock'
                 ? DEFAULT_MOCK_MODEL
-                : next === 'gemini' && slot.slotId === 'keyframe'
-                  ? 'gemini-3.1-flash-lite-image'
-                  : '';
+                : next === 'cloudflare' && slot.slotId === 'keyframe'
+                  ? DEFAULT_CLOUDFLARE_IMAGE_MODEL
+                  : next === 'gemini' && slot.slotId === 'keyframe'
+                    ? 'gemini-3.1-flash-lite-image'
+                    : '';
           patch({
             providerId: next as ProductionProviderId,
             model,

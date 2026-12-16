@@ -409,23 +409,36 @@ export function registerRoutes(app: Express): void {
       providerIdForLog = providerId;
       const provider = getProvider(providerId);
 
-      // Validasi allowlist dan ketersediaan kunci
-      validateConfig(
-        {
-          agentId: 'orchestrator',
-          providerId,
-          model,
-          fallbackModels: [],
-          temperature: null,
-          maxTokens: 1024,
-          timeoutMs: GEMINI_CONNECTION_TEST_TIMEOUT_MS,
-          jsonMode: 'prompt_only',
-          useSearch: false,
-          searchMode: 'single',
-          customBaseUrl,
-        },
-        provider
-      );
+      if (providerId === 'cloudflare') {
+        // Cloudflare khusus gambar kunci, bukan agent teks: tes koneksinya
+        // tidak lewat validasi config agent, cukup allowlist model gambar.
+        const policy = isModelAllowedByServer(providerId, model);
+        if (!policy.allowed) {
+          throw new AppApiError(
+            'invalid_request',
+            400,
+            `Model "${model}" tidak didukung Cloudflare di app ini (${policy.allowlist.join(', ')}).`
+          );
+        }
+      } else {
+        // Validasi allowlist dan ketersediaan kunci
+        validateConfig(
+          {
+            agentId: 'orchestrator',
+            providerId,
+            model,
+            fallbackModels: [],
+            temperature: null,
+            maxTokens: 1024,
+            timeoutMs: GEMINI_CONNECTION_TEST_TIMEOUT_MS,
+            jsonMode: 'prompt_only',
+            useSearch: false,
+            searchMode: 'single',
+            customBaseUrl,
+          },
+          provider
+        );
+      }
 
       if (!provider) {
         throw new AppApiError('invalid_request', 400, 'Provider tidak ditemukan.');

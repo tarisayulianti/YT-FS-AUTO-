@@ -30,12 +30,27 @@ export const JSON_MODES = ['json_schema', 'json_object', 'prompt_only'] as const
 
 export const SEARCH_MODES = ['two_step', 'single'] as const;
 
-export const PROVIDER_IDS = ['mock', 'gemini', 'claude-login', 'openrouter', 'nous', 'custom'] as const;
+export const PROVIDER_IDS = ['mock', 'gemini', 'claude-login', 'cloudflare', 'openrouter', 'nous', 'custom'] as const;
 
-/** Provider yang ditampilkan/dipilih user (keputusan 14 Des 2026: OpenRouter
- * & Nous dihapus; Custom disembunyikan karena membingungkan tanpa katalog).
- * PROVIDER_IDS tetap lengkap hanya untuk membaca config lama. */
+/** Provider yang ditampilkan/dipilih user untuk tugas agent teks (keputusan
+ * 14 Des 2026: OpenRouter & Nous dihapus; Custom disembunyikan karena
+ * membingungkan tanpa katalog). Cloudflare Workers AI khusus slot Gambar
+ * Kunci (produksi), bukan agent teks. PROVIDER_IDS tetap lengkap hanya
+ * untuk membaca config lama. */
 export const UI_PROVIDER_IDS = ['gemini', 'claude-login', 'mock'] as const;
+
+/**
+ * Model gambar Cloudflare Workers AI yang didukung slot Gambar Kunci
+ * (terverifikasi katalog live 16 Des 2026). Ini allowlist server: model
+ * Cloudflare lain ditolak jujur. Leonardo menerima width/height (rasio
+ * 9:16/16:9/1:1); FLUX Schnell keluarannya kotak 1024x1024 tetap.
+ */
+export const CLOUDFLARE_IMAGE_MODELS = [
+  { id: '@cf/leonardo/phoenix-1.0', label: 'Leonardo Phoenix 1.0 (gratis, rasio bebas)' },
+  { id: '@cf/leonardo/lucid-origin', label: 'Leonardo Lucid Origin (gratis, rasio bebas)' },
+  { id: '@cf/black-forest-labs/flux-1-schnell', label: 'FLUX.1 Schnell (gratis, kotak 1:1)' },
+] as const;
+export const DEFAULT_CLOUDFLARE_IMAGE_MODEL = '@cf/leonardo/phoenix-1.0';
 
 /** Model Claude (login) yang benar-benar jalan lewat bridge lokal
  * (terverifikasi dari artifact trace bridge, 14 Des 2026). */
@@ -88,7 +103,7 @@ export const ELEVENLABS_AUDIO_SLOT_BY_KIND = {
 export function isElevenLabsAudioSlotId(slotId: string): slotId is ElevenLabsAudioSlotId {
   return (ELEVENLABS_AUDIO_SLOT_IDS as readonly string[]).includes(slotId);
 }
-export const PRODUCTION_PROVIDER_IDS = ['mock', 'gemini', 'openrouter', 'nous', 'custom', 'elevenlabs'] as const; // claude-login teks saja, bukan slot produksi
+export const PRODUCTION_PROVIDER_IDS = ['mock', 'gemini', 'cloudflare', 'openrouter', 'nous', 'custom', 'elevenlabs'] as const; // claude-login teks saja, bukan slot produksi
 export type ProductionProviderId = (typeof PRODUCTION_PROVIDER_IDS)[number];
 
 /** Saran pilihan cepat ElevenLabs di UI saja — BUKAN allowlist server; model apa pun berformat valid dari tab diterima. */
@@ -149,7 +164,7 @@ export const MAX_REVISION_ROUNDS = 2;
 export const MAX_RECENT_VIDEOS = 3;
 export const MAX_AUDIT_VIDEOS = 10;
 export const KNOWLEDGE_STALE_DAYS = 30;
-export const MODEL_ID_REGEX = /^[A-Za-z0-9._:/-]+$/;
+export const MODEL_ID_REGEX = /^[A-Za-z0-9@._:/-]+$/;
 
 export { AUTO_FREE_FALLBACK_MODELS, DEFAULT_GEMINI_MODEL } from './defaults';
 
@@ -157,6 +172,7 @@ export const PROVIDER_CAPABILITIES = {
   mock: { jsonSchema: true, jsonObject: true, search: false, video: false, image: false },
   gemini: { jsonSchema: true, jsonObject: true, search: true, video: true, image: true },
   'claude-login': { jsonSchema: false, jsonObject: true, search: false, video: false, image: false },
+  cloudflare: { jsonSchema: false, jsonObject: false, search: false, video: false, image: true },
   openrouter: { jsonSchema: true, jsonObject: true, search: true, video: false, image: true },
   nous: { jsonSchema: true, jsonObject: true, search: false, video: false, image: true },
   custom: { jsonSchema: false, jsonObject: true, search: false, video: false, image: false },

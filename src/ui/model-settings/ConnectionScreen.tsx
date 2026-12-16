@@ -49,6 +49,13 @@ export const ConnectionScreen: React.FC<{ c: ModelSettingsController }> = ({ c }
       info: 'suara dialog, SFX & musik',
     },
     {
+      id: 'cloudflare',
+      name: 'Cloudflare',
+      connected: Boolean(statusOf('cloudflare')?.available),
+      source: statusOf('cloudflare')?.connectionSource ?? 'none',
+      info: 'gambar kunci gratis (FLUX/Leonardo)',
+    },
+    {
       id: 'mock',
       name: 'Mock',
       connected: Boolean(statusOf('mock')?.available),
@@ -116,7 +123,7 @@ export const ConnectionScreen: React.FC<{ c: ModelSettingsController }> = ({ c }
                     {busy ? 'Mengetes…' : 'Tes'}
                   </button>
                 )}
-                {row.id !== 'mock' && row.id !== 'claude-login' && row.connected && (
+                {row.id !== 'mock' && row.id !== 'claude-login' && row.id !== 'cloudflare' && row.connected && (
                   <>
                     <button
                       type="button"
@@ -136,11 +143,11 @@ export const ConnectionScreen: React.FC<{ c: ModelSettingsController }> = ({ c }
                     </button>
                   </>
                 )}
-                {row.id === 'mock' && (
+                {(row.id === 'mock' || row.id === 'cloudflare') && (
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void c.handleTestConnection('mock')}
+                    onClick={() => void c.handleTestConnection(row.id)}
                     className={btn}
                   >
                     {busy ? 'Mengetes…' : 'Tes'}
@@ -156,7 +163,7 @@ export const ConnectionScreen: React.FC<{ c: ModelSettingsController }> = ({ c }
                     {busy ? 'Menyambungkan…' : 'Sambungkan ulang'}
                   </button>
                 )}
-                {row.id !== 'mock' && row.id !== 'claude-login' && !row.connected && connectingId !== row.id && (
+                {row.id !== 'mock' && row.id !== 'claude-login' && row.id !== 'cloudflare' && !row.connected && connectingId !== row.id && (
                   <button
                     type="button"
                     onClick={() => {

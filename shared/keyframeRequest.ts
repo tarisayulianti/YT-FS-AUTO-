@@ -85,7 +85,14 @@ export function buildKeyframeRequest(params: {
     return {
       ok: false,
       error:
-        'Slot Gambar Kunci di Pengaturan Model memakai provider ElevenLabs yang tidak membuat gambar. Ubah provider slot ke Mock, Gemini, OpenRouter, atau Nous.',
+        'Slot Gambar Kunci di Pengaturan Model memakai provider ElevenLabs yang tidak membuat gambar. Ubah provider slot ke Cloudflare, Gemini, atau Mock.',
+    };
+  }
+  if (config.providerId === 'cloudflare' && shot.actorIds.length > 0) {
+    return {
+      ok: false,
+      error:
+        'Model gambar Cloudflare (FLUX/Leonardo) tidak menerima foto referensi wajah aktor. Untuk shot beraktor pakai provider Gemini di slot Gambar Kunci, atau buat shot tanpa aktor.',
     };
   }
   if (config.providerId === 'custom') {

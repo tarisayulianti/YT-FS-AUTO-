@@ -11,6 +11,7 @@ import {
   getGeminiClient,
   mapGeminiError,
 } from './providers/gemini';
+import { generateCloudflareKeyframeImage } from './providers/cloudflare';
 import { getNousAccessToken, NOUS_INFERENCE_BASE } from './providers/nousAuth';
 import {
   combineAbortSignals,
@@ -486,6 +487,15 @@ async function callProviderKeyframe(
       };
     case 'gemini':
       return callGeminiKeyframe(req, model, deps);
+    case 'cloudflare': {
+      const image = await generateCloudflareKeyframeImage({
+        req,
+        model,
+        fetchFn,
+        signal: deps.signal,
+      });
+      return validateGeneratedImage(image.mimeType, image.imageBase64);
+    }
     case 'openrouter': {
       if (!env.openrouterBaseUrl) {
         throw new ProviderCallError(
@@ -536,7 +546,7 @@ async function callProviderKeyframe(
       throw new ProviderCallError(
         'capability_missing',
         400,
-        'Provider ElevenLabs tidak membuat gambar. Ubah provider slot Gambar Kunci di Pengaturan Model ke Mock, Gemini, OpenRouter, atau Nous.',
+        'Provider ElevenLabs tidak membuat gambar. Ubah provider slot Gambar Kunci di Pengaturan Model ke Cloudflare, Gemini, atau Mock.',
         false
       );
   }
