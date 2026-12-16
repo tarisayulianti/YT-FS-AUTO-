@@ -51,7 +51,8 @@ interface CloudflareEnvelope {
 async function callCloudflare(params: {
   path: string;
   method: 'GET' | 'POST';
-  body?: Record<string, unknown>;
+  /** Objek biasa dikirim sebagai JSON; FormData dikirim multipart. */
+  body?: Record<string, unknown> | FormData;
   fetchFn: typeof fetch;
   signal?: AbortSignal;
 }): Promise<CloudflareEnvelope> {
@@ -64,10 +65,15 @@ async function callCloudflare(params: {
     CLOUDFLARE_TIMEOUT_MS
   );
   try {
+    // FormData: jangan set Content-Type sendiri; fetch mengisi multipart
+    // beserta boundary-nya.
+    const isForm = params.body instanceof FormData;
     const res = await params.fetchFn(cloudflareUrl(params.path), {
       method: params.method,
-      headers: { 'Content-Type': 'application/json' },
-      ...(params.body ? { body: JSON.stringify(params.body) } : {}),
+      ...(isForm ? {} : { headers: { 'Content-Type': 'application/json' } }),
+      ...(params.body
+        ? { body: isForm ? (params.body as FormData) : JSON.stringify(params.body) }
+        : {}),
       signal,
     });
     const buffer = Buffer.from(await res.arrayBuffer());
@@ -138,18 +144,31 @@ async function callCloudflare(params: {
   }
 }
 
-/** Ukuran piksel per rasio untuk model Leonardo (width/height). */
+/** Ukuran piksel per rasio untuk model yang menerima width/height (Leonardo, FLUX.2). */
 const LEONARDO_SIZE: Record<KeyframeGenerateRequest['aspectRatio'], { width: number; height: number }> = {
   '9:16': { width: 576, height: 1024 },
   '16:9': { width: 1024, height: 576 },
   '1:1': { width: 1024, height: 1024 },
 };
 
+/** Model FLUX.2 Workers AI hanya menerima multipart/form-data, walau cuma prompt. */
+function isFlux2Model(model: string): boolean {
+  return model.startsWith('@cf/black-forest-labs/flux-2-');
+}
+
+/** Jenis gambar dari 12 byte pertama; dokumentasi model tidak menyebut format hasilnya. */
+function sniffImageMime(imageBase64: string): 'image/jpeg' | 'image/png' {
+  const head = Buffer.from(imageBase64.slice(0, 16), 'base64');
+  const isPng =
+    head.length >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+  return isPng ? 'image/png' : 'image/jpeg';
+}
+
 /**
- * Satu gambar kunci via Workers AI. Model Leonardo menerima width/height
- * sesuai rasio rencana; FLUX Schnell keluarannya kotak tetap. Foto
- * referensi wajah tidak didukung model-model ini — ditolak jujur, tidak
- * diabaikan diam-diam.
+ * Satu gambar kunci via Workers AI. Model Leonardo dan FLUX.2 klein menerima
+ * width/height sesuai rasio rencana (FLUX.2 lewat multipart, 4 langkah tetap);
+ * FLUX.1 Schnell keluarannya kotak tetap. Foto referensi wajah tidak
+ * didukung di app ini — ditolak jujur, tidak diabaikan diam-diam.
  */
 export async function generateCloudflareKeyframeImage(params: {
   req: KeyframeGenerateRequest;
@@ -167,14 +186,25 @@ export async function generateCloudflareKeyframeImage(params: {
     );
   }
   const isLeonardo = model.startsWith('@cf/leonardo/');
-  const body: Record<string, unknown> = {
-    prompt:
-      `Buat satu gambar kunci rasio ${req.aspectRatio} dari prompt berikut. ` +
-      `Prompt: ${req.keyframePrompt}`,
-    ...(isLeonardo
-      ? { ...LEONARDO_SIZE[req.aspectRatio], num_steps: 25 }
-      : { steps: 4 }),
-  };
+  const prompt =
+    `Buat satu gambar kunci rasio ${req.aspectRatio} dari prompt berikut. ` +
+    `Prompt: ${req.keyframePrompt}`;
+  let body: Record<string, unknown> | FormData;
+  if (isFlux2Model(model)) {
+    const size = LEONARDO_SIZE[req.aspectRatio];
+    const form = new FormData();
+    form.append('prompt', prompt);
+    form.append('width', String(size.width));
+    form.append('height', String(size.height));
+    body = form;
+  } else {
+    body = {
+      prompt,
+      ...(isLeonardo
+        ? { ...LEONARDO_SIZE[req.aspectRatio], num_steps: 25 }
+        : { steps: 4 }),
+    };
+  }
   const data = await callCloudflare({
     path: `/ai/run/${model}`,
     method: 'POST',
@@ -194,7 +224,7 @@ export async function generateCloudflareKeyframeImage(params: {
       false
     );
   }
-  return { mimeType: 'image/jpeg', imageBase64 };
+  return { mimeType: sniffImageMime(imageBase64), imageBase64 };
 }
 
 let lastTestOk = false;

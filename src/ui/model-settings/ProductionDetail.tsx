@@ -57,7 +57,7 @@ export const ProductionDetail: React.FC<{
   }
   if (slot.providerId === 'cloudflare') {
     warnings.push(
-      'Cloudflare gratis (kuota harian) tapi tidak menerima foto referensi wajah aktor — shot beraktor pakai Gemini. FLUX Schnell keluarannya kotak 1:1; Leonardo mengikuti rasio rencana.'
+      'Cloudflare tidak menerima foto referensi wajah aktor — shot beraktor pakai Gemini. FLUX.1 Schnell keluarannya kotak 1:1; Leonardo dan FLUX.2 klein mengikuti rasio rencana. Model Leonardo/Schnell memakai kuota gratis harian; FLUX.2 klein adalah model mitra, biaya/kuotanya belum terverifikasi di app ini — cek di dasbor Cloudflare.'
     );
     if (
       slot.model.trim() &&

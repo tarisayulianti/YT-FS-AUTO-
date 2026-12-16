@@ -271,7 +271,7 @@ export function defaultModelForProvider(providerId: ProviderId): string {
     case 'cloudflare':
       // Sama dengan DEFAULT_CLOUDFLARE_IMAGE_MODEL di constants (berkas ini
       // tidak boleh impor nilai dari constants: circular).
-      return '@cf/leonardo/phoenix-1.0';
+      return '@cf/black-forest-labs/flux-2-klein-4b';
     case 'openrouter':
       return DEFAULT_OPENROUTER_MODEL;
     case 'nous':

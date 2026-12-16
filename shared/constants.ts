@@ -43,14 +43,17 @@ export const UI_PROVIDER_IDS = ['gemini', 'claude-login', 'mock'] as const;
  * Model gambar Cloudflare Workers AI yang didukung slot Gambar Kunci
  * (terverifikasi katalog live 16 Des 2026). Ini allowlist server: model
  * Cloudflare lain ditolak jujur. Leonardo menerima width/height (rasio
- * 9:16/16:9/1:1); FLUX Schnell keluarannya kotak 1024x1024 tetap.
+ * 9:16/16:9/1:1); FLUX.2 klein 4B juga mengikuti rasio (width/height, 4
+ * langkah tetap, input multipart); FLUX.1 Schnell keluarannya kotak
+ * 1024x1024 tetap. Bawaan: FLUX.2 klein 4B; Phoenix tetap bisa dipilih.
  */
 export const CLOUDFLARE_IMAGE_MODELS = [
+  { id: '@cf/black-forest-labs/flux-2-klein-4b', label: 'FLUX.2 klein 4B (rasio bebas, model mitra: cek biaya)' },
   { id: '@cf/leonardo/phoenix-1.0', label: 'Leonardo Phoenix 1.0 (gratis, rasio bebas)' },
   { id: '@cf/leonardo/lucid-origin', label: 'Leonardo Lucid Origin (gratis, rasio bebas)' },
   { id: '@cf/black-forest-labs/flux-1-schnell', label: 'FLUX.1 Schnell (gratis, kotak 1:1)' },
 ] as const;
-export const DEFAULT_CLOUDFLARE_IMAGE_MODEL = '@cf/leonardo/phoenix-1.0';
+export const DEFAULT_CLOUDFLARE_IMAGE_MODEL = '@cf/black-forest-labs/flux-2-klein-4b';
 
 /** Model Claude (login) yang benar-benar jalan lewat bridge lokal
  * (terverifikasi dari artifact trace bridge, 14 Des 2026). */
